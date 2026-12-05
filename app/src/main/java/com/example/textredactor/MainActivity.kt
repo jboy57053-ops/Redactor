@@ -38,11 +38,23 @@ import androidx.compose.ui.unit.sp
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.OutputStream
+
+private const val PREFS_NAME = "text_redactor_prefs"
+private const val KEY_LETTERS_1 = "letters_1"
+private const val KEY_RULE_1 = "rule_1"
+private const val KEY_LETTERS_2 = "letters_2"
+private const val KEY_RULE_2 = "rule_2"
+
+data class RedactionRule(
+    val letters: String,
+    val ruleType: String
+)
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -60,23 +72,64 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun loadSavedPrefs(context: Context): Quadruple<String, String, String, String> {
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val l1 = prefs.getString(KEY_LETTERS_1, "M") ?: "M"
+    val r1 = prefs.getString(KEY_RULE_1, "Ends with") ?: "Ends with"
+    val l2 = prefs.getString(KEY_LETTERS_2, "") ?: ""
+    val r2 = prefs.getString(KEY_RULE_2, "Starts with") ?: "Starts with"
+    return Quadruple(l1, r1, l2, r2)
+}
+
+private fun savePrefs(context: Context, l1: String, r1: String, l2: String, r2: String) {
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_LETTERS_1, l1)
+        .putString(KEY_RULE_1, r1)
+        .putString(KEY_LETTERS_2, l2)
+        .putString(KEY_RULE_2, r2)
+        .apply()
+}
+
+private data class Quadruple<A, B, C, D>(
+    val first: A,
+    val second: B,
+    val third: C,
+    val fourth: D
+)
+
 @Composable
 fun BatchPhotoRedactorScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    val initial = remember { loadSavedPrefs(context) }
+
     var selectedUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var currentIndex by remember { mutableIntStateOf(0) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
-    var targetLetters by remember { mutableStateOf("M") }
-    var selectedRule by remember { mutableStateOf("Ends with") }
+    var showOptions by remember { mutableStateOf(false) }
+
+    var letters1 by remember { mutableStateOf(initial.first) }
+    var rule1 by remember { mutableStateOf(initial.second) }
+    var letters2 by remember { mutableStateOf(initial.third) }
+    var rule2 by remember { mutableStateOf(initial.fourth) }
+
     var isProcessing by remember { mutableStateOf(false) }
     var progressText by remember { mutableStateOf("Select one or multiple photos to begin") }
 
     val rules = listOf("Ends with", "Starts with", "Contains")
 
-    // Multi-photo gallery picker (up to 50 photos at once)
+    fun persistOptions(
+        newL1: String = letters1,
+        newR1: String = rule1,
+        newL2: String = letters2,
+        newR2: String = rule2
+    ) {
+        savePrefs(context, newL1, newR1, newL2, newR2)
+    }
+
     val multiPhotoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 50)
     ) { uris: List<Uri> ->
@@ -87,6 +140,11 @@ fun BatchPhotoRedactorScreen() {
             progressText = "${uris.size} photo(s) selected — showing 1 of ${uris.size}"
         }
     }
+
+    val activeRulesSummary = buildList {
+        if (letters1.isNotBlank()) add("$rule1 \"${letters1.trim()}\"")
+        if (letters2.isNotBlank()) add("$rule2 \"${letters2.trim()}\"")
+    }.ifEmpty { listOf("No active filter set") }.joinToString("  |  ")
 
     Column(
         modifier = Modifier
@@ -102,11 +160,150 @@ fun BatchPhotoRedactorScreen() {
             color = androidx.compose.ui.graphics.Color.White
         )
 
+        // 1. Select Image Button right up front
+        Button(
+            onClick = {
+                multiPhotoPicker.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            },
+            enabled = !isProcessing,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Text("Select Image")
+        }
+
+        // Current saved filter summary + Change Options toggle button
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp),
+            color = androidx.compose.ui.graphics.Color(0xFF1A1D24)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                    Text(
+                        text = "Active Filters (Saved)",
+                        fontSize = 11.sp,
+                        color = androidx.compose.ui.graphics.Color(0xFF9CA3AF)
+                    )
+                    Text(
+                        text = activeRulesSummary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = androidx.compose.ui.graphics.Color.White
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = { showOptions = !showOptions },
+                    enabled = !isProcessing,
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(if (showOptions) "Hide Options" else "Change Options")
+                }
+            }
+        }
+
+        // Hidden until "Change Options" is tapped
+        if (showOptions) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = androidx.compose.ui.graphics.Color(0xFF161920)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    // Filter Slot 1
+                    Text(
+                        text = "Filter 1",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = androidx.compose.ui.graphics.Color.White
+                    )
+                    OutlinedTextField(
+                        value = letters1,
+                        onValueChange = {
+                            letters1 = it
+                            persistOptions(newL1 = it)
+                        },
+                        label = { Text("Target Letter(s) #1 (e.g. M)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        rules.forEach { rule ->
+                            FilterChip(
+                                selected = rule1 == rule,
+                                onClick = {
+                                    rule1 = rule
+                                    persistOptions(newR1 = rule)
+                                },
+                                label = { Text(rule, fontSize = 12.sp) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = androidx.compose.ui.graphics.Color(0xFF2A2F3A))
+
+                    // Filter Slot 2
+                    Text(
+                        text = "Filter 2 (Optional)",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = androidx.compose.ui.graphics.Color.White
+                    )
+                    OutlinedTextField(
+                        value = letters2,
+                        onValueChange = {
+                            letters2 = it
+                            persistOptions(newL2 = it)
+                        },
+                        label = { Text("Target Letter(s) #2 (e.g. S)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        rules.forEach { rule ->
+                            FilterChip(
+                                selected = rule2 == rule,
+                                onClick = {
+                                    rule2 = rule
+                                    persistOptions(newR2 = rule)
+                                },
+                                label = { Text(rule, fontSize = 12.sp) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // Preview Box
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(300.dp)
+                .height(280.dp)
                 .clip(RoundedCornerShape(16.dp))
                 .background(androidx.compose.ui.graphics.Color(0xFF1A1D24)),
             contentAlignment = Alignment.Center
@@ -126,7 +323,6 @@ fun BatchPhotoRedactorScreen() {
             }
         }
 
-        // Previous / Next navigation when multiple photos are selected
         if (selectedUris.size > 1) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -173,58 +369,27 @@ fun BatchPhotoRedactorScreen() {
             color = androidx.compose.ui.graphics.Color(0xFF9CA3AF)
         )
 
-        // 1. Pick Multiple Photos Button
-        Button(
-            onClick = {
-                multiPhotoPicker.launch(
-                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                )
-            },
-            enabled = !isProcessing,
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp)
-        ) {
-            Text("1. Select Photos (Single or Multiple)")
-        }
-
-        // Target Letters Input
-        OutlinedTextField(
-            value = targetLetters,
-            onValueChange = { targetLetters = it },
-            label = { Text("Target Letter(s) (e.g. M, S, ING)") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp)
-        )
-
-        // Rule Selector Chips
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            rules.forEach { rule ->
-                FilterChip(
-                    selected = selectedRule == rule,
-                    onClick = { selectedRule = rule },
-                    label = { Text(rule) },
-                    modifier = Modifier.weight(1f)
-                )
-            }
-        }
-
-        // 2. Batch Redact & Save Button
+        // Redact & Save Button
         Button(
             onClick = {
                 if (selectedUris.isEmpty()) return@Button
-                if (targetLetters.isBlank()) {
-                    Toast.makeText(context, "Enter target letters first", Toast.LENGTH_SHORT).show()
+
+                val activeRules = buildList {
+                    if (letters1.isNotBlank()) add(RedactionRule(letters1.trim().lowercase(), rule1))
+                    if (letters2.isNotBlank()) add(RedactionRule(letters2.trim().lowercase(), rule2))
+                }
+
+                if (activeRules.isEmpty()) {
+                    Toast.makeText(
+                        context,
+                        "Enter at least one target letter in Change Options first",
+                        Toast.LENGTH_SHORT
+                    ).show()
                     return@Button
                 }
 
                 isProcessing = true
                 val urisToProcess = selectedUris.toList()
-                val query = targetLetters.trim().lowercase()
-                val rule = selectedRule
 
                 scope.launch(Dispatchers.IO) {
                     var totalWordsRedacted = 0
@@ -237,9 +402,8 @@ fun BatchPhotoRedactorScreen() {
                                 progressText = "Processing photo ${index + 1} of ${urisToProcess.size}..."
                             }
 
-                            // Cap max dimension at 2200px to keep 3GB RAM devices safe from OutOfMemory crashes
                             val bmp = loadSafeScaledBitmap(context, uri, maxDimension = 2200)
-                            val (redactedBmp, wordsCount) = redactBitmapSync(recognizer, bmp, query, rule)
+                            val (redactedBmp, wordsCount) = redactBitmapSync(recognizer, bmp, activeRules)
                             totalWordsRedacted += wordsCount
 
                             val filename = "Redacted_${System.currentTimeMillis()}_${index + 1}.png"
@@ -248,7 +412,6 @@ fun BatchPhotoRedactorScreen() {
                             }
                             savedCount++
 
-                            // Update preview with the latest processed photo, recycle old ones cleanly
                             if (index == urisToProcess.lastIndex) {
                                 withContext(Dispatchers.Main) {
                                     currentIndex = index
@@ -283,18 +446,14 @@ fun BatchPhotoRedactorScreen() {
         ) {
             Text(
                 if (isProcessing) "Processing Photos..."
-                else "2. Redact & Save All (${selectedUris.size})"
+                else "Redact & Save All (${selectedUris.size})"
             )
         }
     }
 }
 
-private fun matchesRule(rawWord: String, query: String, rule: String): Boolean {
-    val cleanWord = rawWord
-        .replace(Regex("^[^\\p{L}\\p{N}]+|[^\\p{L}\\p{N}]+$"), "")
-        .lowercase()
-    if (cleanWord.isEmpty()) return false
-
+private fun matchesSingleRule(cleanWord: String, query: String, rule: String): Boolean {
+    if (cleanWord.isEmpty() || query.isEmpty()) return false
     return when (rule) {
         "Ends with" -> cleanWord.endsWith(query)
         "Starts with" -> cleanWord.startsWith(query)
@@ -303,11 +462,18 @@ private fun matchesRule(rawWord: String, query: String, rule: String): Boolean {
     }
 }
 
+private fun matchesAnyRule(rawWord: String, rules: List<RedactionRule>): Boolean {
+    val cleanWord = rawWord
+        .replace(Regex("^[^\\p{L}\\p{N}]+|[^\\p{L}\\p{N}]+$"), "")
+        .lowercase()
+    if (cleanWord.isEmpty()) return false
+    return rules.any { matchesSingleRule(cleanWord, it.letters, it.ruleType) }
+}
+
 private fun redactBitmapSync(
-    recognizer: com.google.mlkit.vision.text.TextRecognizer,
+    recognizer: TextRecognizer,
     source: Bitmap,
-    query: String,
-    rule: String
+    rules: List<RedactionRule>
 ): Pair<Bitmap, Int> {
     val resultBitmap = source.copy(Bitmap.Config.ARGB_8888, true)
     val canvas = Canvas(resultBitmap)
@@ -323,7 +489,7 @@ private fun redactBitmapSync(
     for (block in visionText.textBlocks) {
         for (line in block.lines) {
             for (element in line.elements) {
-                if (matchesRule(element.text, query, rule)) {
+                if (matchesAnyRule(element.text, rules)) {
                     element.boundingBox?.let { rect ->
                         canvas.drawRect(rect, blackPaint)
                         matchCount++
