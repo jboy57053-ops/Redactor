@@ -9,10 +9,10 @@ android {
 
     defaultConfig {
         applicationId = "com.example.textredactor"
-        minSdk = 26 // Android 8.0+ required for Apache POI XML processing
+        minSdk = 24
         targetSdk = 34
-        versionCode = 2
-        versionName = "2.0"
+        versionCode = 3
+        versionName = "3.0"
     }
 
     buildFeatures {
@@ -35,9 +35,6 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
-            excludes += "META-INF/DEPENDENCIES"
-            excludes += "META-INF/LICENSE*"
-            excludes += "META-INF/NOTICE*"
         }
     }
 }
@@ -49,11 +46,10 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
 
-    // Offline Google ML Kit Text Recognition (for Photos & PDF pages)
+    // Coroutines & Google Tasks for smooth background batch processing
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    implementation("com.google.android.gms:play-services-tasks:18.2.0")
+
+    // Offline Google ML Kit Text Recognition
     implementation("com.google.mlkit:text-recognition:16.0.1")
-
-    // Apache POI for reading and modifying PPTX files on Android
-    implementation("org.apache.poi:poi-ooxml:5.2.5")
-    implementation("org.apache.xmlbeans:xmlbeans:5.1.1")
 }
-
