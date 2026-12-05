@@ -7,18 +7,16 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Paint
-import android.graphics.pdf.PdfDocument
-import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
-import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -44,11 +42,7 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.apache.poi.xslf.usermodel.XMLSlideShow
-import org.apache.poi.xslf.usermodel.XSLFTextShape
 import java.io.OutputStream
-
-enum class FileType { NONE, IMAGE, PDF, PPTX }
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -59,7 +53,7 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = androidx.compose.ui.graphics.Color(0xFF0F1115)
                 ) {
-                    UniversalRedactorScreen()
+                    BatchPhotoRedactorScreen()
                 }
             }
         }
@@ -67,54 +61,30 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun UniversalRedactorScreen() {
+fun BatchPhotoRedactorScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var selectedUri by remember { mutableStateOf<Uri?>(null) }
-    var fileName by remember { mutableStateOf("No file selected") }
-    var fileType by remember { mutableStateOf(FileType.NONE) }
-
+    var selectedUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var currentIndex by remember { mutableIntStateOf(0) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
+
     var targetLetters by remember { mutableStateOf("M") }
     var selectedRule by remember { mutableStateOf("Ends with") }
     var isProcessing by remember { mutableStateOf(false) }
-    var statusText by remember { mutableStateOf("Pick an Image, PDF, or PPTX file to begin") }
+    var progressText by remember { mutableStateOf("Select one or multiple photos to begin") }
 
     val rules = listOf("Ends with", "Starts with", "Contains")
 
-    val filePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
-        uri?.let {
-            selectedUri = it
-            val name = getFileName(context, it)
-            fileName = name
-            val mime = context.contentResolver.getType(it) ?: ""
-
-            when {
-                mime.startsWith("image/") || name.endsWith(".png", true) || name.endsWith(".jpg", true) || name.endsWith(".jpeg", true) -> {
-                    fileType = FileType.IMAGE
-                    val bmp = loadMutableBitmap(context, it)
-                    previewBitmap = bmp
-                    statusText = "Image ready (${bmp.width}x${bmp.height} px)"
-                }
-                mime == "application/pdf" || name.endsWith(".pdf", true) -> {
-                    fileType = FileType.PDF
-                    previewBitmap = renderFirstPdfPage(context, it)
-                    statusText = "PDF loaded: $name (Showing Page 1 preview)"
-                }
-                mime.contains("presentation") || name.endsWith(".pptx", true) -> {
-                    fileType = FileType.PPTX
-                    previewBitmap = null
-                    statusText = "PowerPoint loaded: $name (Ready to redact slides)"
-                }
-                else -> {
-                    fileType = FileType.NONE
-                    previewBitmap = null
-                    statusText = "Unsupported file format. Please pick Image, PDF, or PPTX."
-                }
-            }
+    // Multi-photo gallery picker (up to 50 photos at once)
+    val multiPhotoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 50)
+    ) { uris: List<Uri> ->
+        if (uris.isNotEmpty()) {
+            selectedUris = uris
+            currentIndex = 0
+            previewBitmap = loadSafeScaledBitmap(context, uris[0], maxDimension = 1600)
+            progressText = "${uris.size} photo(s) selected — showing 1 of ${uris.size}"
         }
     }
 
@@ -123,10 +93,10 @@ fun UniversalRedactorScreen() {
             .fillMaxSize()
             .padding(16.dp)
             .verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(
-            text = "Universal File Redactor",
+            text = "Batch Photo Redactor",
             fontSize = 24.sp,
             fontWeight = FontWeight.Bold,
             color = androidx.compose.ui.graphics.Color.White
@@ -144,52 +114,77 @@ fun UniversalRedactorScreen() {
             if (previewBitmap != null) {
                 Image(
                     bitmap = previewBitmap!!.asImageBitmap(),
-                    contentDescription = "Preview",
+                    contentDescription = "Photo Preview",
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Fit
                 )
             } else {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = when (fileType) {
-                            FileType.PPTX -> "📊 PPTX Presentation Selected"
-                            FileType.NONE -> "No File Selected"
-                            else -> "Preview Unavailable"
-                        },
-                        color = androidx.compose.ui.graphics.Color.White,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = fileName,
-                        color = androidx.compose.ui.graphics.Color.Gray,
-                        fontSize = 12.sp
-                    )
+                Text(
+                    text = "No Photos Selected",
+                    color = androidx.compose.ui.graphics.Color.Gray
+                )
+            }
+        }
+
+        // Previous / Next navigation when multiple photos are selected
+        if (selectedUris.size > 1) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        if (currentIndex > 0) {
+                            currentIndex--
+                            previewBitmap = loadSafeScaledBitmap(context, selectedUris[currentIndex], 1600)
+                            progressText = "Photo ${currentIndex + 1} of ${selectedUris.size}"
+                        }
+                    },
+                    enabled = currentIndex > 0 && !isProcessing
+                ) {
+                    Text("< Prev")
+                }
+
+                Text(
+                    text = "${currentIndex + 1} / ${selectedUris.size}",
+                    color = androidx.compose.ui.graphics.Color.White,
+                    fontWeight = FontWeight.SemiBold
+                )
+
+                OutlinedButton(
+                    onClick = {
+                        if (currentIndex < selectedUris.size - 1) {
+                            currentIndex++
+                            previewBitmap = loadSafeScaledBitmap(context, selectedUris[currentIndex], 1600)
+                            progressText = "Photo ${currentIndex + 1} of ${selectedUris.size}"
+                        }
+                    },
+                    enabled = currentIndex < selectedUris.size - 1 && !isProcessing
+                ) {
+                    Text("Next >")
                 }
             }
         }
 
         Text(
-            text = statusText,
+            text = progressText,
             fontSize = 13.sp,
             color = androidx.compose.ui.graphics.Color(0xFF9CA3AF)
         )
 
-        // 1. Pick File Button
+        // 1. Pick Multiple Photos Button
         Button(
             onClick = {
-                filePicker.launch(
-                    arrayOf(
-                        "image/*",
-                        "application/pdf",
-                        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-                    )
+                multiPhotoPicker.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                 )
             },
+            enabled = !isProcessing,
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(12.dp)
         ) {
-            Text("1. Pick Image, PDF, or PPTX")
+            Text("1. Select Photos (Single or Multiple)")
         }
 
         // Target Letters Input
@@ -217,69 +212,82 @@ fun UniversalRedactorScreen() {
             }
         }
 
-        // 2. Process & Export Button
+        // 2. Batch Redact & Save Button
         Button(
             onClick = {
-                val uri = selectedUri ?: return@Button
+                if (selectedUris.isEmpty()) return@Button
                 if (targetLetters.isBlank()) {
                     Toast.makeText(context, "Enter target letters first", Toast.LENGTH_SHORT).show()
                     return@Button
                 }
 
                 isProcessing = true
-                statusText = "Processing ${fileType.name}... Please wait."
+                val urisToProcess = selectedUris.toList()
+                val query = targetLetters.trim().lowercase()
+                val rule = selectedRule
 
                 scope.launch(Dispatchers.IO) {
+                    var totalWordsRedacted = 0
+                    var savedCount = 0
+                    val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+
                     try {
-                        val query = targetLetters.trim().lowercase()
-                        when (fileType) {
-                            FileType.IMAGE -> {
-                                val base = loadMutableBitmap(context, uri)
-                                val (redactedBmp, count) = redactBitmapSync(base, query, selectedRule)
-                                saveToDownloads(context, "Redacted_${System.currentTimeMillis()}.png", "image/png") { out ->
-                                    redactedBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-                                }
+                        for ((index, uri) in urisToProcess.withIndex()) {
+                            withContext(Dispatchers.Main) {
+                                progressText = "Processing photo ${index + 1} of ${urisToProcess.size}..."
+                            }
+
+                            // Cap max dimension at 2200px to keep 3GB RAM devices safe from OutOfMemory crashes
+                            val bmp = loadSafeScaledBitmap(context, uri, maxDimension = 2200)
+                            val (redactedBmp, wordsCount) = redactBitmapSync(recognizer, bmp, query, rule)
+                            totalWordsRedacted += wordsCount
+
+                            val filename = "Redacted_${System.currentTimeMillis()}_${index + 1}.png"
+                            saveImageToPictures(context, filename) { out ->
+                                redactedBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                            }
+                            savedCount++
+
+                            // Update preview with the latest processed photo, recycle old ones cleanly
+                            if (index == urisToProcess.lastIndex) {
                                 withContext(Dispatchers.Main) {
+                                    currentIndex = index
                                     previewBitmap = redactedBmp
-                                    statusText = "Saved PNG to Downloads! ($count words blacked out)"
                                 }
+                            } else {
+                                redactedBmp.recycle()
                             }
-                            FileType.PDF -> {
-                                val (firstPagePreview, totalWords, pageCount) = redactAndSavePdf(context, uri, query, selectedRule)
-                                withContext(Dispatchers.Main) {
-                                    if (firstPagePreview != null) previewBitmap = firstPagePreview
-                                    statusText = "Saved PDF to Downloads! ($totalWords words blacked out across $pageCount pages)"
-                                }
+                            if (bmp !== redactedBmp && !bmp.isRecycled) {
+                                bmp.recycle()
                             }
-                            FileType.PPTX -> {
-                                val totalWords = redactAndSavePptx(context, uri, query, selectedRule)
-                                withContext(Dispatchers.Main) {
-                                    statusText = "Saved PPTX to Downloads! ($totalWords words redacted in slides)"
-                                }
-                            }
-                            FileType.NONE -> {}
+                        }
+
+                        withContext(Dispatchers.Main) {
+                            progressText = "Done! Saved $savedCount photo(s) to Pictures/TextRedactor ($totalWordsRedacted words blacked out)"
                         }
                     } catch (e: Exception) {
                         withContext(Dispatchers.Main) {
-                            statusText = "Error: ${e.localizedMessage}"
+                            progressText = "Error: ${e.localizedMessage}"
                         }
                     } finally {
+                        recognizer.close()
                         withContext(Dispatchers.Main) {
                             isProcessing = false
                         }
                     }
                 }
             },
-            enabled = !isProcessing && fileType != FileType.NONE,
+            enabled = !isProcessing && selectedUris.isNotEmpty(),
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(12.dp)
         ) {
-            Text(if (isProcessing) "Processing & Saving..." else "2. Redact & Save to Downloads")
+            Text(
+                if (isProcessing) "Processing Photos..."
+                else "2. Redact & Save All (${selectedUris.size})"
+            )
         }
     }
 }
-
-// --- CORE REDACTION ENGINES ---
 
 private fun matchesRule(rawWord: String, query: String, rule: String): Boolean {
     val cleanWord = rawWord
@@ -295,8 +303,12 @@ private fun matchesRule(rawWord: String, query: String, rule: String): Boolean {
     }
 }
 
-// 1. IMAGE OCR & BLACKOUT
-private fun redactBitmapSync(source: Bitmap, query: String, rule: String): Pair<Bitmap, Int> {
+private fun redactBitmapSync(
+    recognizer: com.google.mlkit.vision.text.TextRecognizer,
+    source: Bitmap,
+    query: String,
+    rule: String
+): Pair<Bitmap, Int> {
     val resultBitmap = source.copy(Bitmap.Config.ARGB_8888, true)
     val canvas = Canvas(resultBitmap)
     val blackPaint = Paint().apply {
@@ -305,7 +317,6 @@ private fun redactBitmapSync(source: Bitmap, query: String, rule: String): Pair<
         isAntiAlias = false
     }
 
-    val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     val visionText = Tasks.await(recognizer.process(InputImage.fromBitmap(source, 0)))
 
     var matchCount = 0
@@ -324,115 +335,21 @@ private fun redactBitmapSync(source: Bitmap, query: String, rule: String): Pair<
     return Pair(resultBitmap, matchCount)
 }
 
-// 2. PDF RENDER -> OCR -> REBUILD PDF
-private fun redactAndSavePdf(context: Context, uri: Uri, query: String, rule: String): Triple<Bitmap?, Int, Int> {
-    val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: throw Exception("Cannot open PDF")
-    val renderer = PdfRenderer(pfd)
-    val newPdf = PdfDocument()
-
-    var totalMatches = 0
-    var firstPageResult: Bitmap? = null
-    val pageCount = renderer.pageCount
-
-    for (i in 0 until pageCount) {
-        val page = renderer.openPage(i)
-        // Render at 2x scale for crisp OCR text detection
-        val width = page.width * 2
-        val height = page.height * 2
-        val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-        bmp.eraseColor(Color.WHITE)
-        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-        page.close()
-
-        val (redactedPage, matches) = redactBitmapSync(bmp, query, rule)
-        totalMatches += matches
-        if (i == 0) firstPageResult = redactedPage
-
-        val pageInfo = PdfDocument.PageInfo.Builder(width, height, i + 1).create()
-        val pdfPage = newPdf.startPage(pageInfo)
-        pdfPage.canvas.drawBitmap(redactedPage, 0f, 0f, null)
-        newPdf.finishPage(pdfPage)
-    }
-
-    renderer.close()
-    pfd.close()
-
-    saveToDownloads(context, "Redacted_${System.currentTimeMillis()}.pdf", "application/pdf") { out ->
-        newPdf.writeTo(out)
-    }
-    newPdf.close()
-
-    return Triple(firstPageResult, totalMatches, pageCount)
-}
-
-// 3. PPTX SLIDE TEXT PARSER & REDACTOR
-private fun redactAndSavePptx(context: Context, uri: Uri, query: String, rule: String): Int {
-    val inputStream = context.contentResolver.openInputStream(uri) ?: throw Exception("Cannot open PPTX")
-    val ppt = XMLSlideShow(inputStream)
-    inputStream.close()
-
-    var totalMatches = 0
-
-    for (slide in ppt.slides) {
-        for (shape in slide.shapes) {
-            if (shape is XSLFTextShape) {
-                for (paragraph in shape.textParagraphs) {
-                    for (run in paragraph.textRuns) {
-                        val originalText = run.rawText ?: continue
-                        // Split by spaces while keeping structure, redact matching words with solid block characters
-                        val words = originalText.split(Regex("(?<=\\s)|(?=\\s)"))
-                        val updatedText = words.joinToString("") { token ->
-                            if (token.isNotBlank() && matchesRule(token, query, rule)) {
-                                totalMatches++
-                                "█".repeat(token.length)
-                            } else {
-                                token
-                            }
-                        }
-                        run.setText(updatedText)
-                    }
-                }
-            }
-        }
-    }
-
-    saveToDownloads(
-        context,
-        "Redacted_${System.currentTimeMillis()}.pptx",
-        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-    ) { out ->
-        ppt.write(out)
-    }
-    ppt.close()
-
-    return totalMatches
-}
-
-// --- FILE HELPERS ---
-
-private fun renderFirstPdfPage(context: Context, uri: Uri): Bitmap? {
-    return try {
-        val pfd = context.contentResolver.openFileDescriptor(uri, "r") ?: return null
-        val renderer = PdfRenderer(pfd)
-        val page = renderer.openPage(0)
-        val bmp = Bitmap.createBitmap(page.width * 2, page.height * 2, Bitmap.Config.ARGB_8888)
-        bmp.eraseColor(Color.WHITE)
-        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-        page.close()
-        renderer.close()
-        pfd.close()
-        bmp
-    } catch (e: Exception) {
-        null
-    }
-}
-
-private fun loadMutableBitmap(context: Context, uri: Uri): Bitmap {
+private fun loadSafeScaledBitmap(context: Context, uri: Uri, maxDimension: Int): Bitmap {
     val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
         val source = ImageDecoder.createSource(context.contentResolver, uri)
-        ImageDecoder.decodeBitmap(source) { decoder, _, _ ->
+        ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
             decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
             decoder.isMutableRequired = true
+            val width = info.size.width
+            val height = info.size.height
+            if (width > maxDimension || height > maxDimension) {
+                val scale = maxDimension.toFloat() / maxOf(width, height)
+                decoder.setTargetSize(
+                    (width * scale).toInt().coerceAtLeast(1),
+                    (height * scale).toInt().coerceAtLeast(1)
+                )
+            }
         }
     } else {
         @Suppress("DEPRECATION")
@@ -441,31 +358,19 @@ private fun loadMutableBitmap(context: Context, uri: Uri): Bitmap {
     return raw.copy(Bitmap.Config.ARGB_8888, true)
 }
 
-private fun getFileName(context: Context, uri: Uri): String {
-    var result = "Selected_File"
-    context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-        if (cursor.moveToFirst()) {
-            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-            if (idx >= 0) result = cursor.getString(idx)
-        }
-    }
-    return result
-}
-
-private fun saveToDownloads(context: Context, filename: String, mimeType: String, writeAction: (OutputStream) -> Unit) {
+private fun saveImageToPictures(context: Context, filename: String, writeAction: (OutputStream) -> Unit) {
     val values = ContentValues().apply {
         put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
-        put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+        put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/TextRedactor")
         }
     }
 
-    val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-        ?: throw Exception("Failed to create file in Downloads")
+    val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        ?: throw Exception("Failed to save image to Gallery")
 
     context.contentResolver.openOutputStream(uri)?.use { stream ->
         writeAction(stream)
     }
 }
-
