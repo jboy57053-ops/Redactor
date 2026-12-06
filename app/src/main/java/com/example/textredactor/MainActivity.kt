@@ -130,7 +130,7 @@ fun BatchPhotoRedactorScreen() {
     val initial = remember { loadSavedPrefs(context) }
 
     var selectedUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
-    var currentIndex by remember { mutableIntStateOf(0) }
+    var currentIndex by remember { mutableStateOf(0) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
     var showOptions by remember { mutableStateOf(false) }
@@ -144,10 +144,10 @@ fun BatchPhotoRedactorScreen() {
     var mode2 by remember { mutableStateOf(initial.mode2) }
 
     var isProcessing by remember { mutableStateOf(false) }
-    var progressFraction by remember { mutableFloatStateOf(0f) }
-    var progressPercent by remember { mutableIntStateOf(0) }
-    var photosProcessedCount by remember { mutableIntStateOf(0) }
-    var totalPhotosCount by remember { mutableIntStateOf(0) }
+    var progressFraction by remember { mutableStateOf(0f) }
+    var progressPercent by remember { mutableStateOf(0) }
+    var photosProcessedCount by remember { mutableStateOf(0) }
+    var totalPhotosCount by remember { mutableStateOf(0) }
     var showProgressUi by remember { mutableStateOf(false) }
     var summaryResultText by remember { mutableStateOf("") }
 
@@ -345,7 +345,7 @@ fun BatchPhotoRedactorScreen() {
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 LinearProgressIndicator(
-                    progress = { progressFraction },
+                    progress = progressFraction,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(8.dp)
