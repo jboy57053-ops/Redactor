@@ -57,6 +57,7 @@ private const val KEY_MODE_2 = "mode_2"
 
 private const val MODE_SAL = "Sal Mode"
 private const val MODE_LETRA = "Letra Mode"
+private const val MAX_SELECTED_PHOTOS = 85
 
 data class RedactionRule(
     val letters: String,
@@ -165,14 +166,14 @@ fun BatchPhotoRedactorScreen() {
     }
 
     val multiPhotoPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 500)
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = MAX_SELECTED_PHOTOS)
     ) { uris: List<Uri> ->
         if (uris.isNotEmpty()) {
-            selectedUris = uris
+            selectedUris = uris.take(MAX_SELECTED_PHOTOS)
             currentIndex = 0
             summaryResultText = ""
             showProgressUi = false
-            previewBitmap = loadSafeScaledBitmap(context, uris[0], maxDimension = 1600)
+            previewBitmap = loadSafeScaledBitmap(context, selectedUris[0], maxDimension = 1400)
         }
     }
 
@@ -217,7 +218,6 @@ fun BatchPhotoRedactorScreen() {
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    // Filter 1
                     OutlinedTextField(
                         value = letters1,
                         onValueChange = {
@@ -278,7 +278,6 @@ fun BatchPhotoRedactorScreen() {
 
                     HorizontalDivider(color = androidx.compose.ui.graphics.Color(0xFF2A2F3A))
 
-                    // Filter 2
                     OutlinedTextField(
                         value = letters2,
                         onValueChange = {
@@ -340,7 +339,6 @@ fun BatchPhotoRedactorScreen() {
             }
         }
 
-        // Progress Bar, Percentage, and Amount of Photos Processed Only
         if (showProgressUi) {
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -373,7 +371,6 @@ fun BatchPhotoRedactorScreen() {
             }
         }
 
-        // Preview Box
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -402,7 +399,7 @@ fun BatchPhotoRedactorScreen() {
                     onClick = {
                         if (currentIndex > 0) {
                             currentIndex--
-                            previewBitmap = loadSafeScaledBitmap(context, selectedUris[currentIndex], 1600)
+                            previewBitmap = loadSafeScaledBitmap(context, selectedUris[currentIndex], 1400)
                         }
                     },
                     enabled = currentIndex > 0 && !isProcessing
@@ -420,7 +417,7 @@ fun BatchPhotoRedactorScreen() {
                     onClick = {
                         if (currentIndex < selectedUris.size - 1) {
                             currentIndex++
-                            previewBitmap = loadSafeScaledBitmap(context, selectedUris[currentIndex], 1600)
+                            previewBitmap = loadSafeScaledBitmap(context, selectedUris[currentIndex], 1400)
                         }
                     },
                     enabled = currentIndex < selectedUris.size - 1 && !isProcessing
@@ -462,30 +459,36 @@ fun BatchPhotoRedactorScreen() {
 
                     try {
                         for ((index, uri) in urisToProcess.withIndex()) {
-                            val bmp = loadSafeScaledBitmap(context, uri, maxDimension = 2200)
-                            val (redactedBmp, wordsInPhoto) = redactBitmapSync(recognizer, bmp, activeRules)
-                            totalFilteredWords += wordsInPhoto
+                            var bmp: Bitmap? = null
+                            var redactedBmp: Bitmap? = null
+                            try {
+                                bmp = loadSafeScaledBitmap(context, uri, maxDimension = 1600)
+                                val (processed, wordsInPhoto) = redactBitmapSync(recognizer, bmp, activeRules)
+                                redactedBmp = processed
+                                totalFilteredWords += wordsInPhoto
 
-                            val filename = "Redacted_${System.currentTimeMillis()}_${index + 1}.png"
-                            saveImageToPictures(context, filename) { out ->
-                                redactedBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                                val filename = "Redacted_${System.currentTimeMillis()}_${index + 1}.png"
+                                saveImageToPictures(context, filename) { out ->
+                                    redactedBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                                }
+
+                                if (index == urisToProcess.lastIndex) {
+                                    withContext(Dispatchers.Main) {
+                                        currentIndex = index
+                                        previewBitmap = redactedBmp
+                                    }
+                                    redactedBmp = null
+                                }
+                            } catch (_: Exception) {
+                                // Skip unreadable/problematic photo without crashing the batch
+                            } finally {
+                                redactedBmp?.let { if (!it.isRecycled) it.recycle() }
+                                bmp?.let { if (it !== redactedBmp && !it.isRecycled) it.recycle() }
                             }
 
                             val doneCount = index + 1
                             val fraction = doneCount.toFloat() / total.toFloat()
                             val percent = (fraction * 100f).toInt().coerceIn(0, 100)
-
-                            if (index == urisToProcess.lastIndex) {
-                                withContext(Dispatchers.Main) {
-                                    currentIndex = index
-                                    previewBitmap = redactedBmp
-                                }
-                            } else {
-                                redactedBmp.recycle()
-                            }
-                            if (bmp !== redactedBmp && !bmp.isRecycled) {
-                                bmp.recycle()
-                            }
 
                             withContext(Dispatchers.Main) {
                                 photosProcessedCount = doneCount
@@ -530,8 +533,8 @@ fun BatchPhotoRedactorScreen() {
 private fun expandRect2x(rect: Rect, boundsWidth: Int, boundsHeight: Int): Rect {
     val cx = rect.exactCenterX()
     val cy = rect.exactCenterY()
-    val halfW = rect.width().toFloat() // 2x width -> half-width = width
-    val halfH = rect.height().toFloat() // 2x height -> half-height = height
+    val halfW = rect.width().toFloat()
+    val halfH = rect.height().toFloat()
 
     val left = (cx - halfW).toInt().coerceIn(0, boundsWidth)
     val top = (cy - halfH).toInt().coerceIn(0, boundsHeight)
@@ -580,7 +583,6 @@ private fun spanToRect(
     val rawText = element.text
     val symbols = element.symbols
 
-    // Merge all characters in the matched span (e.g., both 'o' and 's' together) into one Rect
     if (symbols.size == rawText.length) {
         var merged: Rect? = null
         for (cleanIdx in span) {
