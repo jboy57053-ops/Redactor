@@ -460,30 +460,34 @@ fun BatchPhotoRedactorScreen() {
                     try {
                         for ((index, uri) in urisToProcess.withIndex()) {
                             var bmp: Bitmap? = null
-                            var redactedBmp: Bitmap? = null
+                            var keepForPreview = false
                             try {
                                 bmp = loadSafeScaledBitmap(context, uri, maxDimension = 1600)
                                 val (processed, wordsInPhoto) = redactBitmapSync(recognizer, bmp, activeRules)
-                                redactedBmp = processed
                                 totalFilteredWords += wordsInPhoto
 
                                 val filename = "Redacted_${System.currentTimeMillis()}_${index + 1}.png"
                                 saveImageToPictures(context, filename) { out ->
-                                    redactedBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                                    processed.compress(Bitmap.CompressFormat.PNG, 100, out)
                                 }
 
                                 if (index == urisToProcess.lastIndex) {
+                                    keepForPreview = true
                                     withContext(Dispatchers.Main) {
                                         currentIndex = index
-                                        previewBitmap = redactedBmp
+                                        previewBitmap = processed
                                     }
-                                    redactedBmp = null
+                                } else if (!processed.isRecycled) {
+                                    processed.recycle()
                                 }
                             } catch (_: Exception) {
                                 // Skip unreadable/problematic photo without crashing the batch
                             } finally {
-                                redactedBmp?.let { if (!it.isRecycled) it.recycle() }
-                                bmp?.let { if (it !== redactedBmp && !it.isRecycled) it.recycle() }
+                                bmp?.let {
+                                    if (!keepForPreview && !it.isRecycled) {
+                                        it.recycle()
+                                    }
+                                }
                             }
 
                             val doneCount = index + 1
