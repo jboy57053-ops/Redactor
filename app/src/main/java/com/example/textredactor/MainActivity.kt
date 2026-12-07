@@ -8,10 +8,12 @@ import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -45,34 +47,69 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.xmlpull.v1.XmlPullParser
+import org.xmlpull.v1.XmlPullParserFactory
+import java.io.ByteArrayOutputStream
 import java.io.OutputStream
+import java.util.zip.ZipInputStream
 
 private const val PREFS_NAME = "text_redactor_prefs"
+
 private const val KEY_LETTERS_1 = "letters_1"
-private const val KEY_RULE_1 = "rule_1"
+private const val KEY_ENDS_1 = "ends_1"
+private const val KEY_STARTS_1 = "starts_1"
+private const val KEY_CONTAINS_1 = "contains_1"
 private const val KEY_MODE_1 = "mode_1"
+private const val KEY_COLOR_1 = "color_1"
+
 private const val KEY_LETTERS_2 = "letters_2"
-private const val KEY_RULE_2 = "rule_2"
+private const val KEY_ENDS_2 = "ends_2"
+private const val KEY_STARTS_2 = "starts_2"
+private const val KEY_CONTAINS_2 = "contains_2"
 private const val KEY_MODE_2 = "mode_2"
+private const val KEY_COLOR_2 = "color_2"
 
 private const val MODE_SAL = "Sal Mode"
 private const val MODE_LETRA = "Letra Mode"
 private const val MAX_SELECTED_PHOTOS = 85
 
-data class RedactionRule(
+private val COLOR_OPTIONS = listOf("White", "Black", "Red", "Green", "Blue")
+
+private fun colorNameToAndroidColor(colorName: String): Int {
+    return when (colorName) {
+        "White" -> Color.WHITE
+        "Black" -> Color.BLACK
+        "Red" -> Color.RED
+        "Green" -> Color.GREEN
+        "Blue" -> Color.BLUE
+        else -> Color.BLACK
+    }
+}
+
+private data class ColoredRect(
+    val rect: Rect,
+    val colorInt: Int
+)
+
+private data class FilterConfig(
     val letters: String,
-    val ruleType: String,
-    val mode: String
+    val endsWith: Boolean,
+    val startsWith: Boolean,
+    val contains: Boolean,
+    val mode: String,
+    val colorName: String
 )
 
 private data class SavedSettings(
-    val letters1: String,
-    val rule1: String,
-    val mode1: String,
-    val letters2: String,
-    val rule2: String,
-    val mode2: String
+    val f1: FilterConfig,
+    val f2: FilterConfig
 )
+
+private enum class SelectionSource {
+    NONE,
+    IMAGES,
+    DOCUMENT
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -92,34 +129,161 @@ class MainActivity : ComponentActivity() {
 
 private fun loadSavedPrefs(context: Context): SavedSettings {
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    return SavedSettings(
-        letters1 = prefs.getString(KEY_LETTERS_1, "M") ?: "M",
-        rule1 = prefs.getString(KEY_RULE_1, "Ends with") ?: "Ends with",
-        mode1 = prefs.getString(KEY_MODE_1, MODE_SAL) ?: MODE_SAL,
-        letters2 = prefs.getString(KEY_LETTERS_2, "") ?: "",
-        rule2 = prefs.getString(KEY_RULE_2, "Starts with") ?: "Starts with",
-        mode2 = prefs.getString(KEY_MODE_2, MODE_SAL) ?: MODE_SAL
+    val f1 = FilterConfig(
+        letters = prefs.getString(KEY_LETTERS_1, "M") ?: "M",
+        endsWith = prefs.getBoolean(KEY_ENDS_1, true),
+        startsWith = prefs.getBoolean(KEY_STARTS_1, false),
+        contains = prefs.getBoolean(KEY_CONTAINS_1, false),
+        mode = prefs.getString(KEY_MODE_1, MODE_SAL) ?: MODE_SAL,
+        colorName = prefs.getString(KEY_COLOR_1, "Black") ?: "Black"
+    )
+    val f2 = FilterConfig(
+        letters = prefs.getString(KEY_LETTERS_2, "") ?: "",
+        endsWith = prefs.getBoolean(KEY_ENDS_2, false),
+        startsWith = prefs.getBoolean(KEY_STARTS_2, true),
+        contains = prefs.getBoolean(KEY_CONTAINS_2, false),
+        mode = prefs.getString(KEY_MODE_2, MODE_SAL) ?: MODE_SAL,
+        colorName = prefs.getString(KEY_COLOR_2, "Black") ?: "Black"
+    )
+    return SavedSettings(f1 = f1, f2 = f2)
+}
+
+private fun savePrefs(context: Context, f1: FilterConfig, f2: FilterConfig) {
+    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        .edit()
+        .putString(KEY_LETTERS_1, f1.letters)
+        .putBoolean(KEY_ENDS_1, f1.endsWith)
+        .putBoolean(KEY_STARTS_1, f1.startsWith)
+        .putBoolean(KEY_CONTAINS_1, f1.contains)
+        .putString(KEY_MODE_1, f1.mode)
+        .putString(KEY_COLOR_1, f1.colorName)
+        .putString(KEY_LETTERS_2, f2.letters)
+        .putBoolean(KEY_ENDS_2, f2.endsWith)
+        .putBoolean(KEY_STARTS_2, f2.startsWith)
+        .putBoolean(KEY_CONTAINS_2, f2.contains)
+        .putString(KEY_MODE_2, f2.mode)
+        .putString(KEY_COLOR_2, f2.colorName)
+        .apply()
+}
+
+@Composable
+private fun ColorPickerDialog(
+    onSelectColor: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "Choose a color",
+                fontWeight = FontWeight.SemiBold
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                COLOR_OPTIONS.forEach { colorName ->
+                    OutlinedButton(
+                        onClick = {
+                            onSelectColor(colorName)
+                            onDismiss()
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(colorName)
+                    }
+                }
+            }
+        },
+        confirmButton = {}
     )
 }
 
-private fun savePrefs(
-    context: Context,
-    l1: String,
-    r1: String,
-    m1: String,
-    l2: String,
-    r2: String,
-    m2: String
+@Composable
+private fun FilterEditorSection(
+    label: String,
+    letters: String,
+    onLettersChange: (String) -> Unit,
+    endsWith: Boolean,
+    startsWith: Boolean,
+    contains: Boolean,
+    onToggleEnds: () -> Unit,
+    onToggleStarts: () -> Unit,
+    onToggleContains: () -> Unit,
+    mode: String,
+    onModeChange: (String) -> Unit,
+    onOpenColorDialog: () -> Unit
 ) {
-    context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        .edit()
-        .putString(KEY_LETTERS_1, l1)
-        .putString(KEY_RULE_1, r1)
-        .putString(KEY_MODE_1, m1)
-        .putString(KEY_LETTERS_2, l2)
-        .putString(KEY_RULE_2, r2)
-        .putString(KEY_MODE_2, m2)
-        .apply()
+    val modes = listOf(MODE_SAL, MODE_LETRA)
+
+    OutlinedTextField(
+        value = letters,
+        onValueChange = onLettersChange,
+        label = { Text(label) },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp)
+    )
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        FilterChip(
+            selected = endsWith,
+            onClick = onToggleEnds,
+            label = { Text("Ends with", fontSize = 12.sp) },
+            modifier = Modifier.weight(1f)
+        )
+        FilterChip(
+            selected = startsWith,
+            onClick = onToggleStarts,
+            label = { Text("Starts with", fontSize = 12.sp) },
+            modifier = Modifier.weight(1f)
+        )
+        FilterChip(
+            selected = contains,
+            onClick = onToggleContains,
+            label = { Text("Contains", fontSize = 12.sp) },
+            modifier = Modifier.weight(1f)
+        )
+    }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        modes.forEach { m ->
+            if (mode == m) {
+                Button(
+                    onClick = { onModeChange(m) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(m)
+                }
+            } else {
+                OutlinedButton(
+                    onClick = { onModeChange(m) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(m)
+                }
+            }
+        }
+    }
+
+    OutlinedButton(
+        onClick = onOpenColorDialog,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp)
+    ) {
+        Text("Change bounding box color")
+    }
 }
 
 @Composable
@@ -129,19 +293,29 @@ fun BatchPhotoRedactorScreen() {
 
     val initial = remember { loadSavedPrefs(context) }
 
+    var selectionSource by remember { mutableStateOf(SelectionSource.NONE) }
     var selectedUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var selectedDocUri by remember { mutableStateOf<Uri?>(null) }
+    var docPageCount by remember { mutableStateOf(0) }
     var currentIndex by remember { mutableStateOf(0) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
     var showOptions by remember { mutableStateOf(false) }
+    var activeColorDialogTarget by remember { mutableStateOf<Int?>(null) }
 
-    var letters1 by remember { mutableStateOf(initial.letters1) }
-    var rule1 by remember { mutableStateOf(initial.rule1) }
-    var mode1 by remember { mutableStateOf(initial.mode1) }
+    var letters1 by remember { mutableStateOf(initial.f1.letters) }
+    var ends1 by remember { mutableStateOf(initial.f1.endsWith) }
+    var starts1 by remember { mutableStateOf(initial.f1.startsWith) }
+    var contains1 by remember { mutableStateOf(initial.f1.contains) }
+    var mode1 by remember { mutableStateOf(initial.f1.mode) }
+    var color1 by remember { mutableStateOf(initial.f1.colorName) }
 
-    var letters2 by remember { mutableStateOf(initial.letters2) }
-    var rule2 by remember { mutableStateOf(initial.rule2) }
-    var mode2 by remember { mutableStateOf(initial.mode2) }
+    var letters2 by remember { mutableStateOf(initial.f2.letters) }
+    var ends2 by remember { mutableStateOf(initial.f2.endsWith) }
+    var starts2 by remember { mutableStateOf(initial.f2.startsWith) }
+    var contains2 by remember { mutableStateOf(initial.f2.contains) }
+    var mode2 by remember { mutableStateOf(initial.f2.mode) }
+    var color2 by remember { mutableStateOf(initial.f2.colorName) }
 
     var isProcessing by remember { mutableStateOf(false) }
     var progressFraction by remember { mutableStateOf(0f) }
@@ -151,29 +325,103 @@ fun BatchPhotoRedactorScreen() {
     var showProgressUi by remember { mutableStateOf(false) }
     var summaryResultText by remember { mutableStateOf("") }
 
-    val rules = listOf("Ends with", "Starts with", "Contains")
-    val modes = listOf(MODE_SAL, MODE_LETRA)
+    val totalSelectedItems = when (selectionSource) {
+        SelectionSource.IMAGES -> selectedUris.size
+        SelectionSource.DOCUMENT -> docPageCount
+        SelectionSource.NONE -> 0
+    }
 
-    fun persistOptions(
-        newL1: String = letters1,
-        newR1: String = rule1,
-        newM1: String = mode1,
-        newL2: String = letters2,
-        newR2: String = rule2,
-        newM2: String = mode2
+    fun persistCurrent(
+        l1: String = letters1,
+        e1: Boolean = ends1,
+        s1: Boolean = starts1,
+        c1: Boolean = contains1,
+        m1: String = mode1,
+        col1: String = color1,
+        l2: String = letters2,
+        e2: Boolean = ends2,
+        s2: Boolean = starts2,
+        c2: Boolean = contains2,
+        m2: String = mode2,
+        col2: String = color2
     ) {
-        savePrefs(context, newL1, newR1, newM1, newL2, newR2, newM2)
+        savePrefs(
+            context = context,
+            f1 = FilterConfig(l1, e1, s1, c1, m1, col1),
+            f2 = FilterConfig(l2, e2, s2, c2, m2, col2)
+        )
+    }
+
+    if (activeColorDialogTarget != null) {
+        ColorPickerDialog(
+            onSelectColor = { chosenColor ->
+                if (activeColorDialogTarget == 1) {
+                    color1 = chosenColor
+                    persistCurrent(col1 = chosenColor)
+                } else if (activeColorDialogTarget == 2) {
+                    color2 = chosenColor
+                    persistCurrent(col2 = chosenColor)
+                }
+            },
+            onDismiss = { activeColorDialogTarget = null }
+        )
     }
 
     val multiPhotoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = MAX_SELECTED_PHOTOS)
     ) { uris: List<Uri> ->
         if (uris.isNotEmpty()) {
+            selectionSource = SelectionSource.IMAGES
             selectedUris = uris.take(MAX_SELECTED_PHOTOS)
+            selectedDocUri = null
+            docPageCount = 0
             currentIndex = 0
             summaryResultText = ""
             showProgressUi = false
             previewBitmap = loadSafeScaledBitmap(context, selectedUris[0], maxDimension = 1400)
+        }
+    }
+
+    val documentPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch(Dispatchers.IO) {
+                try {
+                    val pages = inspectDocumentPageCount(context, uri)
+                    val firstPreview = if (pages > 0) {
+                        renderDocumentPageBitmap(context, uri, pageIndex = 0, maxDimension = 1400)
+                    } else {
+                        null
+                    }
+                    withContext(Dispatchers.Main) {
+                        if (pages > 0 && firstPreview != null) {
+                            selectionSource = SelectionSource.DOCUMENT
+                            selectedDocUri = uri
+                            selectedUris = emptyList()
+                            docPageCount = pages
+                            currentIndex = 0
+                            summaryResultText = ""
+                            showProgressUi = false
+                            previewBitmap = firstPreview
+                        } else {
+                            Toast.makeText(
+                                context,
+                                "Unsupported or empty PDF/PPTX",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                } catch (e: Exception) {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(
+                            context,
+                            "Error: ${e.localizedMessage}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
         }
     }
 
@@ -198,6 +446,22 @@ fun BatchPhotoRedactorScreen() {
         }
 
         OutlinedButton(
+            onClick = {
+                documentPicker.launch(
+                    arrayOf(
+                        "application/pdf",
+                        "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                    )
+                )
+            },
+            enabled = !isProcessing,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Text("Select PDF / PPTX")
+        }
+
+        OutlinedButton(
             onClick = { showOptions = !showOptions },
             enabled = !isProcessing,
             modifier = Modifier.fillMaxWidth(),
@@ -218,123 +482,89 @@ fun BatchPhotoRedactorScreen() {
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    OutlinedTextField(
-                        value = letters1,
-                        onValueChange = {
+                    FilterEditorSection(
+                        label = "Target 1",
+                        letters = letters1,
+                        onLettersChange = {
                             letters1 = it
-                            persistOptions(newL1 = it)
+                            persistCurrent(l1 = it)
                         },
-                        label = { Text("Target 1") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
+                        endsWith = ends1,
+                        startsWith = starts1,
+                        contains = contains1,
+                        onToggleEnds = {
+                            val nextEnds = !ends1
+                            val nextContains = if (nextEnds) false else contains1
+                            ends1 = nextEnds
+                            contains1 = nextContains
+                            persistCurrent(e1 = nextEnds, c1 = nextContains)
+                        },
+                        onToggleStarts = {
+                            val nextStarts = !starts1
+                            val nextContains = if (nextStarts) false else contains1
+                            starts1 = nextStarts
+                            contains1 = nextContains
+                            persistCurrent(s1 = nextStarts, c1 = nextContains)
+                        },
+                        onToggleContains = {
+                            val nextContains = !contains1
+                            val nextEnds = if (nextContains) false else ends1
+                            val nextStarts = if (nextContains) false else starts1
+                            contains1 = nextContains
+                            ends1 = nextEnds
+                            starts1 = nextStarts
+                            persistCurrent(e1 = nextEnds, s1 = nextStarts, c1 = nextContains)
+                        },
+                        mode = mode1,
+                        onModeChange = {
+                            mode1 = it
+                            persistCurrent(m1 = it)
+                        },
+                        onOpenColorDialog = { activeColorDialogTarget = 1 }
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        rules.forEach { rule ->
-                            FilterChip(
-                                selected = rule1 == rule,
-                                onClick = {
-                                    rule1 = rule
-                                    persistOptions(newR1 = rule)
-                                },
-                                label = { Text(rule, fontSize = 12.sp) },
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        modes.forEach { mode ->
-                            if (mode1 == mode) {
-                                Button(
-                                    onClick = {
-                                        mode1 = mode
-                                        persistOptions(newM1 = mode)
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(10.dp)
-                                ) {
-                                    Text(mode)
-                                }
-                            } else {
-                                OutlinedButton(
-                                    onClick = {
-                                        mode1 = mode
-                                        persistOptions(newM1 = mode)
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(10.dp)
-                                ) {
-                                    Text(mode)
-                                }
-                            }
-                        }
-                    }
 
                     HorizontalDivider(color = androidx.compose.ui.graphics.Color(0xFF2A2F3A))
 
-                    OutlinedTextField(
-                        value = letters2,
-                        onValueChange = {
+                    FilterEditorSection(
+                        label = "Target 2",
+                        letters = letters2,
+                        onLettersChange = {
                             letters2 = it
-                            persistOptions(newL2 = it)
+                            persistCurrent(l2 = it)
                         },
-                        label = { Text("Target 2") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
+                        endsWith = ends2,
+                        startsWith = starts2,
+                        contains = contains2,
+                        onToggleEnds = {
+                            val nextEnds = !ends2
+                            val nextContains = if (nextEnds) false else contains2
+                            ends2 = nextEnds
+                            contains2 = nextContains
+                            persistCurrent(e2 = nextEnds, c2 = nextContains)
+                        },
+                        onToggleStarts = {
+                            val nextStarts = !starts2
+                            val nextContains = if (nextStarts) false else contains2
+                            starts2 = nextStarts
+                            contains2 = nextContains
+                            persistCurrent(s2 = nextStarts, c2 = nextContains)
+                        },
+                        onToggleContains = {
+                            val nextContains = !contains2
+                            val nextEnds = if (nextContains) false else ends2
+                            val nextStarts = if (nextContains) false else starts2
+                            contains2 = nextContains
+                            ends2 = nextEnds
+                            starts2 = nextStarts
+                            persistCurrent(e2 = nextEnds, s2 = nextStarts, c2 = nextContains)
+                        },
+                        mode = mode2,
+                        onModeChange = {
+                            mode2 = it
+                            persistCurrent(m2 = it)
+                        },
+                        onOpenColorDialog = { activeColorDialogTarget = 2 }
                     )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        rules.forEach { rule ->
-                            FilterChip(
-                                selected = rule2 == rule,
-                                onClick = {
-                                    rule2 = rule
-                                    persistOptions(newR2 = rule)
-                                },
-                                label = { Text(rule, fontSize = 12.sp) },
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        modes.forEach { mode ->
-                            if (mode2 == mode) {
-                                Button(
-                                    onClick = {
-                                        mode2 = mode
-                                        persistOptions(newM2 = mode)
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(10.dp)
-                                ) {
-                                    Text(mode)
-                                }
-                            } else {
-                                OutlinedButton(
-                                    onClick = {
-                                        mode2 = mode
-                                        persistOptions(newM2 = mode)
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                    shape = RoundedCornerShape(10.dp)
-                                ) {
-                                    Text(mode)
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -389,7 +619,7 @@ fun BatchPhotoRedactorScreen() {
             }
         }
 
-        if (selectedUris.size > 1) {
+        if (totalSelectedItems > 1) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -398,8 +628,22 @@ fun BatchPhotoRedactorScreen() {
                 OutlinedButton(
                     onClick = {
                         if (currentIndex > 0) {
-                            currentIndex--
-                            previewBitmap = loadSafeScaledBitmap(context, selectedUris[currentIndex], 1400)
+                            val targetIdx = currentIndex - 1
+                            currentIndex = targetIdx
+                            scope.launch(Dispatchers.IO) {
+                                val bmp = when (selectionSource) {
+                                    SelectionSource.IMAGES ->
+                                        loadSafeScaledBitmap(context, selectedUris[targetIdx], 1400)
+                                    SelectionSource.DOCUMENT ->
+                                        selectedDocUri?.let {
+                                            renderDocumentPageBitmap(context, it, targetIdx, 1400)
+                                        }
+                                    SelectionSource.NONE -> null
+                                }
+                                withContext(Dispatchers.Main) {
+                                    if (bmp != null) previewBitmap = bmp
+                                }
+                            }
                         }
                     },
                     enabled = currentIndex > 0 && !isProcessing
@@ -408,19 +652,33 @@ fun BatchPhotoRedactorScreen() {
                 }
 
                 Text(
-                    text = "${currentIndex + 1} / ${selectedUris.size}",
+                    text = "${currentIndex + 1} / $totalSelectedItems",
                     color = androidx.compose.ui.graphics.Color.White,
                     fontWeight = FontWeight.SemiBold
                 )
 
                 OutlinedButton(
                     onClick = {
-                        if (currentIndex < selectedUris.size - 1) {
-                            currentIndex++
-                            previewBitmap = loadSafeScaledBitmap(context, selectedUris[currentIndex], 1400)
+                        if (currentIndex < totalSelectedItems - 1) {
+                            val targetIdx = currentIndex + 1
+                            currentIndex = targetIdx
+                            scope.launch(Dispatchers.IO) {
+                                val bmp = when (selectionSource) {
+                                    SelectionSource.IMAGES ->
+                                        loadSafeScaledBitmap(context, selectedUris[targetIdx], 1400)
+                                    SelectionSource.DOCUMENT ->
+                                        selectedDocUri?.let {
+                                            renderDocumentPageBitmap(context, it, targetIdx, 1400)
+                                        }
+                                    SelectionSource.NONE -> null
+                                }
+                                withContext(Dispatchers.Main) {
+                                    if (bmp != null) previewBitmap = bmp
+                                }
+                            }
                         }
                     },
-                    enabled = currentIndex < selectedUris.size - 1 && !isProcessing
+                    enabled = currentIndex < totalSelectedItems - 1 && !isProcessing
                 ) {
                     Text("Next >")
                 }
@@ -429,21 +687,41 @@ fun BatchPhotoRedactorScreen() {
 
         Button(
             onClick = {
-                if (selectedUris.isEmpty()) return@Button
+                if (totalSelectedItems == 0) return@Button
 
-                val activeRules = buildList {
-                    if (letters1.isNotBlank()) {
-                        add(RedactionRule(letters1.trim().lowercase(), rule1, mode1))
+                val activeFilters = buildList {
+                    if (letters1.isNotBlank() && (ends1 || starts1 || contains1)) {
+                        add(
+                            FilterConfig(
+                                letters = letters1.trim().lowercase(),
+                                endsWith = ends1,
+                                startsWith = starts1,
+                                contains = contains1,
+                                mode = mode1,
+                                colorName = color1
+                            )
+                        )
                     }
-                    if (letters2.isNotBlank()) {
-                        add(RedactionRule(letters2.trim().lowercase(), rule2, mode2))
+                    if (letters2.isNotBlank() && (ends2 || starts2 || contains2)) {
+                        add(
+                            FilterConfig(
+                                letters = letters2.trim().lowercase(),
+                                endsWith = ends2,
+                                startsWith = starts2,
+                                contains = contains2,
+                                mode = mode2,
+                                colorName = color2
+                            )
+                        )
                     }
                 }
 
-                if (activeRules.isEmpty()) return@Button
+                if (activeFilters.isEmpty()) return@Button
 
-                val urisToProcess = selectedUris.toList()
-                val total = urisToProcess.size
+                val sourceSnapshot = selectionSource
+                val urisSnapshot = selectedUris.toList()
+                val docUriSnapshot = selectedDocUri
+                val total = totalSelectedItems
 
                 isProcessing = true
                 showProgressUi = true
@@ -458,30 +736,42 @@ fun BatchPhotoRedactorScreen() {
                     val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
 
                     try {
-                        for ((index, uri) in urisToProcess.withIndex()) {
+                        for (index in 0 until total) {
                             var bmp: Bitmap? = null
                             var keepForPreview = false
                             try {
-                                bmp = loadSafeScaledBitmap(context, uri, maxDimension = 1600)
-                                val (processed, wordsInPhoto) = redactBitmapSync(recognizer, bmp, activeRules)
-                                totalFilteredWords += wordsInPhoto
-
-                                val filename = "Redacted_${System.currentTimeMillis()}_${index + 1}.png"
-                                saveImageToPictures(context, filename) { out ->
-                                    processed.compress(Bitmap.CompressFormat.PNG, 100, out)
+                                bmp = when (sourceSnapshot) {
+                                    SelectionSource.IMAGES ->
+                                        loadSafeScaledBitmap(context, urisSnapshot[index], maxDimension = 1600)
+                                    SelectionSource.DOCUMENT ->
+                                        docUriSnapshot?.let {
+                                            renderDocumentPageBitmap(context, it, index, maxDimension = 1600)
+                                        }
+                                    SelectionSource.NONE -> null
                                 }
 
-                                if (index == urisToProcess.lastIndex) {
-                                    keepForPreview = true
-                                    withContext(Dispatchers.Main) {
-                                        currentIndex = index
-                                        previewBitmap = processed
+                                if (bmp != null) {
+                                    val (processed, wordsInItem) =
+                                        redactBitmapSync(recognizer, bmp, activeFilters)
+                                    totalFilteredWords += wordsInItem
+
+                                    val filename = "Redacted_${System.currentTimeMillis()}_${index + 1}.png"
+                                    saveImageToPictures(context, filename) { out ->
+                                        processed.compress(Bitmap.CompressFormat.PNG, 100, out)
                                     }
-                                } else if (!processed.isRecycled) {
-                                    processed.recycle()
+
+                                    if (index == total - 1) {
+                                        keepForPreview = true
+                                        withContext(Dispatchers.Main) {
+                                            currentIndex = index
+                                            previewBitmap = processed
+                                        }
+                                    } else if (!processed.isRecycled) {
+                                        processed.recycle()
+                                    }
                                 }
                             } catch (_: Exception) {
-                                // Skip unreadable/problematic photo without crashing the batch
+                                // Skip unreadable item without aborting batch
                             } finally {
                                 bmp?.let {
                                     if (!keepForPreview && !it.isRecycled) {
@@ -516,11 +806,11 @@ fun BatchPhotoRedactorScreen() {
                     }
                 }
             },
-            enabled = !isProcessing && selectedUris.isNotEmpty(),
+            enabled = !isProcessing && totalSelectedItems > 0,
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(12.dp)
         ) {
-            Text(if (isProcessing) "Processing..." else "Redact (${selectedUris.size})")
+            Text(if (isProcessing) "Processing..." else "Redact ($totalSelectedItems)")
         }
 
         if (summaryResultText.isNotEmpty()) {
@@ -532,6 +822,171 @@ fun BatchPhotoRedactorScreen() {
             )
         }
     }
+}
+
+private fun isPdfUri(context: Context, uri: Uri): Boolean {
+    val mime = context.contentResolver.getType(uri)?.lowercase().orEmpty()
+    val path = uri.toString().lowercase()
+    return mime.contains("pdf") || path.endsWith(".pdf")
+}
+
+private fun inspectDocumentPageCount(context: Context, uri: Uri): Int {
+    return if (isPdfUri(context, uri)) {
+        context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+            PdfRenderer(pfd).use { renderer ->
+                renderer.pageCount
+            }
+        } ?: 0
+    } else {
+        extractPptxSlides(context, uri).size
+    }
+}
+
+private fun extractPptxSlides(context: Context, uri: Uri): List<List<String>> {
+    val slideEntries = mutableMapOf<Int, List<String>>()
+    val factory = XmlPullParserFactory.newInstance().apply { isNamespaceAware = true }
+
+    context.contentResolver.openInputStream(uri)?.use { inputStream ->
+        ZipInputStream(inputStream).use { zip ->
+            var entry = zip.nextEntry
+            while (entry != null) {
+                if (!entry.isDirectory) {
+                    val match = Regex("^ppt/slides/slide(\\d+)\\.xml$").find(entry.name)
+                    if (match != null) {
+                        val slideNum = match.groupValues[1].toIntOrNull() ?: Int.MAX_VALUE
+                        val bytes = readZipEntryBytes(zip)
+                        val paragraphs = parseSlideParagraphs(factory, bytes)
+                        slideEntries[slideNum] = paragraphs
+                    }
+                }
+                zip.closeEntry()
+                entry = zip.nextEntry
+            }
+        }
+    }
+
+    return slideEntries.toSortedMap().values.toList()
+}
+
+private fun readZipEntryBytes(zip: ZipInputStream): ByteArray {
+    val out = ByteArrayOutputStream()
+    val buffer = ByteArray(4096)
+    var len = zip.read(buffer)
+    while (len != -1) {
+        out.write(buffer, 0, len)
+        len = zip.read(buffer)
+    }
+    return out.toByteArray()
+}
+
+private fun parseSlideParagraphs(factory: XmlPullParserFactory, xmlBytes: ByteArray): List<String> {
+    val parser = factory.newPullParser()
+    parser.setInput(xmlBytes.inputStream(), "UTF-8")
+
+    val paragraphs = mutableListOf<String>()
+    val currentLine = StringBuilder()
+    var event = parser.eventType
+
+    while (event != XmlPullParser.END_DOCUMENT) {
+        when (event) {
+            XmlPullParser.START_TAG -> {
+                if (parser.name == "p") {
+                    currentLine.clear()
+                } else if (parser.name == "t") {
+                    currentLine.append(parser.nextText())
+                }
+            }
+            XmlPullParser.END_TAG -> {
+                if (parser.name == "p") {
+                    val line = currentLine.toString().trim()
+                    if (line.isNotEmpty()) {
+                        paragraphs.add(line)
+                    }
+                }
+            }
+        }
+        event = parser.next()
+    }
+    return paragraphs
+}
+
+private fun renderDocumentPageBitmap(
+    context: Context,
+    uri: Uri,
+    pageIndex: Int,
+    maxDimension: Int
+): Bitmap? {
+    return if (isPdfUri(context, uri)) {
+        renderPdfPage(context, uri, pageIndex, maxDimension)
+    } else {
+        val slides = extractPptxSlides(context, uri)
+        val lines = slides.getOrNull(pageIndex) ?: return null
+        renderSlideToBitmap(lines, pageIndex + 1, maxDimension)
+    }
+}
+
+private fun renderPdfPage(
+    context: Context,
+    uri: Uri,
+    pageIndex: Int,
+    maxDimension: Int
+): Bitmap? {
+    val pfd: ParcelFileDescriptor = context.contentResolver.openFileDescriptor(uri, "r") ?: return null
+    pfd.use { descriptor ->
+        PdfRenderer(descriptor).use { renderer ->
+            if (pageIndex !in 0 until renderer.pageCount) return null
+            renderer.openPage(pageIndex).use { page ->
+                val scale = minOf(
+                    1f,
+                    maxDimension.toFloat() / maxOf(page.width, page.height).toFloat()
+                )
+                val w = (page.width * scale).toInt().coerceAtLeast(1)
+                val h = (page.height * scale).toInt().coerceAtLeast(1)
+                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                bmp.eraseColor(Color.WHITE)
+                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                return bmp
+            }
+        }
+    }
+}
+
+private fun renderSlideToBitmap(lines: List<String>, slideNumber: Int, maxDimension: Int): Bitmap {
+    val width = maxDimension
+    val height = (maxDimension * 9f / 16f).toInt().coerceAtLeast(600)
+    val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bmp)
+    canvas.drawColor(Color.WHITE)
+
+    val headerPaint = Paint().apply {
+        color = Color.DKGRAY
+        textSize = 28f
+        isAntiAlias = true
+    }
+    val textPaint = Paint().apply {
+        color = Color.BLACK
+        textSize = 38f
+        isAntiAlias = true
+    }
+
+    canvas.drawText("Slide $slideNumber", 48f, 56f, headerPaint)
+
+    var y = 120f
+    val maxWidth = width - 96f
+    for (line in lines) {
+        if (y > height - 48f) break
+        var start = 0
+        while (start < line.length && y <= height - 48f) {
+            val count = textPaint.breakText(line, start, line.length, true, maxWidth, null)
+            if (count <= 0) break
+            canvas.drawText(line, start, start + count, 48f, y, textPaint)
+            y += 52f
+            start += count
+        }
+        y += 14f
+    }
+
+    return bmp
 }
 
 private fun expandRect2x(rect: Rect, boundsWidth: Int, boundsHeight: Int): Rect {
@@ -547,32 +1002,34 @@ private fun expandRect2x(rect: Rect, boundsWidth: Int, boundsHeight: Int): Rect 
     return Rect(left, top, right, bottom)
 }
 
-private fun findMatchedSpans(cleanWord: String, query: String, ruleType: String): List<IntRange> {
+private fun findMatchedSpansForFilter(cleanWord: String, filter: FilterConfig): List<IntRange> {
+    val query = filter.letters
     if (cleanWord.isEmpty() || query.isEmpty() || cleanWord.length < query.length) return emptyList()
     val spans = mutableListOf<IntRange>()
 
-    when (ruleType) {
-        "Starts with" -> {
-            if (cleanWord.startsWith(query)) {
-                spans.add(0 until query.length)
-            }
+    if (filter.contains) {
+        var searchFrom = 0
+        while (searchFrom <= cleanWord.length - query.length) {
+            val idx = cleanWord.indexOf(query, searchFrom)
+            if (idx == -1) break
+            spans.add(idx until (idx + query.length))
+            searchFrom = idx + 1
         }
-        "Ends with" -> {
-            if (cleanWord.endsWith(query)) {
-                val start = cleanWord.length - query.length
-                spans.add(start until cleanWord.length)
-            }
-        }
-        "Contains" -> {
-            var searchFrom = 0
-            while (searchFrom <= cleanWord.length - query.length) {
-                val idx = cleanWord.indexOf(query, searchFrom)
-                if (idx == -1) break
-                spans.add(idx until (idx + query.length))
-                searchFrom = idx + 1
-            }
+        return spans
+    }
+
+    if (filter.startsWith && cleanWord.startsWith(query)) {
+        spans.add(0 until query.length)
+    }
+
+    if (filter.endsWith && cleanWord.endsWith(query)) {
+        val start = cleanWord.length - query.length
+        val endSpan = start until cleanWord.length
+        if (spans.none { it == endSpan }) {
+            spans.add(endSpan)
         }
     }
+
     return spans
 }
 
@@ -616,12 +1073,11 @@ private fun spanToRect(
 private fun redactBitmapSync(
     recognizer: TextRecognizer,
     source: Bitmap,
-    rules: List<RedactionRule>
+    filters: List<FilterConfig>
 ): Pair<Bitmap, Int> {
     val resultBitmap = source.copy(Bitmap.Config.ARGB_8888, true)
     val canvas = Canvas(resultBitmap)
-    val blackPaint = Paint().apply {
-        color = Color.BLACK
+    val paint = Paint().apply {
         style = Paint.Style.FILL
         isAntiAlias = false
     }
@@ -640,13 +1096,14 @@ private fun redactBitmapSync(
                 if (cleanWord.isEmpty()) continue
 
                 var wordMatched = false
-                val rectsToDraw = mutableListOf<Rect>()
+                val rectsToDraw = mutableListOf<ColoredRect>()
 
-                for (rule in rules) {
-                    val spans = findMatchedSpans(cleanWord, rule.letters, rule.ruleType)
+                for (filter in filters) {
+                    val spans = findMatchedSpansForFilter(cleanWord, filter)
                     if (spans.isNotEmpty()) {
                         wordMatched = true
-                        if (rule.mode == MODE_LETRA) {
+                        val colorInt = colorNameToAndroidColor(filter.colorName)
+                        if (filter.mode == MODE_LETRA) {
                             for (span in spans) {
                                 spanToRect(
                                     element = element,
@@ -655,12 +1112,15 @@ private fun redactBitmapSync(
                                     leadingTrim = leadingTrim,
                                     bitmapWidth = resultBitmap.width,
                                     bitmapHeight = resultBitmap.height
-                                )?.let { rectsToDraw.add(it) }
+                                )?.let { rectsToDraw.add(ColoredRect(it, colorInt)) }
                             }
                         } else {
                             element.boundingBox?.let { wordBox ->
                                 rectsToDraw.add(
-                                    expandRect2x(wordBox, resultBitmap.width, resultBitmap.height)
+                                    ColoredRect(
+                                        rect = expandRect2x(wordBox, resultBitmap.width, resultBitmap.height),
+                                        colorInt = colorInt
+                                    )
                                 )
                             }
                         }
@@ -669,8 +1129,9 @@ private fun redactBitmapSync(
 
                 if (wordMatched) {
                     filteredWordsCount++
-                    for (rect in rectsToDraw) {
-                        canvas.drawRect(rect, blackPaint)
+                    for (item in rectsToDraw) {
+                        paint.color = item.colorInt
+                        canvas.drawRect(item.rect, paint)
                     }
                 }
             }
