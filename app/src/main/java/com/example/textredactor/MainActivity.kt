@@ -69,10 +69,14 @@ private const val KEY_CONTAINS_2 = "contains_2"
 private const val KEY_MODE_2 = "mode_2"
 private const val KEY_COLOR_2 = "color_2"
 
+private const val KEY_MAX_DIMENSION = "max_dimension"
+
 private const val MODE_SAL = "Sal Mode"
 private const val MODE_LETRA = "Letra Mode"
 private const val MAX_SELECTED_PHOTOS = 85
+private const val PREVIEW_MAX_DIMENSION = 1000
 
+private val DIMENSION_PRESETS = listOf(1000, 1400, 1600, 2000)
 private val COLOR_OPTIONS = listOf("White", "Black", "Red", "Green", "Blue")
 
 private fun colorNameToAndroidColor(colorName: String): Int {
@@ -102,7 +106,8 @@ private data class FilterConfig(
 
 private data class SavedSettings(
     val f1: FilterConfig,
-    val f2: FilterConfig
+    val f2: FilterConfig,
+    val maxDimension: Int
 )
 
 private enum class SelectionSource {
@@ -145,10 +150,12 @@ private fun loadSavedPrefs(context: Context): SavedSettings {
         mode = prefs.getString(KEY_MODE_2, MODE_SAL) ?: MODE_SAL,
         colorName = prefs.getString(KEY_COLOR_2, "Black") ?: "Black"
     )
-    return SavedSettings(f1 = f1, f2 = f2)
+    val savedDim = prefs.getInt(KEY_MAX_DIMENSION, 1600)
+    val validDim = if (savedDim in DIMENSION_PRESETS) savedDim else 1600
+    return SavedSettings(f1 = f1, f2 = f2, maxDimension = validDim)
 }
 
-private fun savePrefs(context: Context, f1: FilterConfig, f2: FilterConfig) {
+private fun savePrefs(context: Context, f1: FilterConfig, f2: FilterConfig, maxDimension: Int) {
     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         .edit()
         .putString(KEY_LETTERS_1, f1.letters)
@@ -163,6 +170,7 @@ private fun savePrefs(context: Context, f1: FilterConfig, f2: FilterConfig) {
         .putBoolean(KEY_CONTAINS_2, f2.contains)
         .putString(KEY_MODE_2, f2.mode)
         .putString(KEY_COLOR_2, f2.colorName)
+        .putInt(KEY_MAX_DIMENSION, maxDimension)
         .apply()
 }
 
@@ -286,6 +294,18 @@ private fun FilterEditorSection(
     }
 }
 
+private fun createPreviewCopy(source: Bitmap, maxDimension: Int): Bitmap {
+    val w = source.width
+    val h = source.height
+    if (w <= maxDimension && h <= maxDimension) {
+        return source.copy(Bitmap.Config.ARGB_8888, false)
+    }
+    val scale = maxDimension.toFloat() / maxOf(w, h).toFloat()
+    val targetW = (w * scale).toInt().coerceAtLeast(1)
+    val targetH = (h * scale).toInt().coerceAtLeast(1)
+    return Bitmap.createScaledBitmap(source, targetW, targetH, true)
+}
+
 @Composable
 fun BatchPhotoRedactorScreen() {
     val context = LocalContext.current
@@ -302,6 +322,7 @@ fun BatchPhotoRedactorScreen() {
 
     var showOptions by remember { mutableStateOf(false) }
     var activeColorDialogTarget by remember { mutableStateOf<Int?>(null) }
+    var maxDimension by remember { mutableStateOf(initial.maxDimension) }
 
     var letters1 by remember { mutableStateOf(initial.f1.letters) }
     var ends1 by remember { mutableStateOf(initial.f1.endsWith) }
@@ -343,12 +364,14 @@ fun BatchPhotoRedactorScreen() {
         s2: Boolean = starts2,
         c2: Boolean = contains2,
         m2: String = mode2,
-        col2: String = color2
+        col2: String = color2,
+        dim: Int = maxDimension
     ) {
         savePrefs(
             context = context,
             f1 = FilterConfig(l1, e1, s1, c1, m1, col1),
-            f2 = FilterConfig(l2, e2, s2, c2, m2, col2)
+            f2 = FilterConfig(l2, e2, s2, c2, m2, col2),
+            maxDimension = dim
         )
     }
 
@@ -378,7 +401,7 @@ fun BatchPhotoRedactorScreen() {
             currentIndex = 0
             summaryResultText = ""
             showProgressUi = false
-            previewBitmap = loadSafeScaledBitmap(context, selectedUris[0], maxDimension = 1400)
+            previewBitmap = loadSafeScaledBitmap(context, selectedUris[0], maxDimension = PREVIEW_MAX_DIMENSION)
         }
     }
 
@@ -390,7 +413,7 @@ fun BatchPhotoRedactorScreen() {
                 try {
                     val pages = inspectDocumentPageCount(context, uri)
                     val firstPreview = if (pages > 0) {
-                        renderDocumentPageBitmap(context, uri, pageIndex = 0, maxDimension = 1400)
+                        renderDocumentPageBitmap(context, uri, pageIndex = 0, maxDimension = PREVIEW_MAX_DIMENSION)
                     } else {
                         null
                     }
@@ -459,6 +482,20 @@ fun BatchPhotoRedactorScreen() {
             shape = RoundedCornerShape(12.dp)
         ) {
             Text("Select PDF / PPTX")
+        }
+
+        OutlinedButton(
+            onClick = {
+                val currentIdx = DIMENSION_PRESETS.indexOf(maxDimension)
+                val nextDim = DIMENSION_PRESETS[(currentIdx + 1) % DIMENSION_PRESETS.size]
+                maxDimension = nextDim
+                persistCurrent(dim = nextDim)
+            },
+            enabled = !isProcessing,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Text("ChangeMaxDimension: $maxDimension")
         }
 
         OutlinedButton(
@@ -633,10 +670,10 @@ fun BatchPhotoRedactorScreen() {
                             scope.launch(Dispatchers.IO) {
                                 val bmp = when (selectionSource) {
                                     SelectionSource.IMAGES ->
-                                        loadSafeScaledBitmap(context, selectedUris[targetIdx], 1400)
+                                        loadSafeScaledBitmap(context, selectedUris[targetIdx], PREVIEW_MAX_DIMENSION)
                                     SelectionSource.DOCUMENT ->
                                         selectedDocUri?.let {
-                                            renderDocumentPageBitmap(context, it, targetIdx, 1400)
+                                            renderDocumentPageBitmap(context, it, targetIdx, PREVIEW_MAX_DIMENSION)
                                         }
                                     SelectionSource.NONE -> null
                                 }
@@ -665,10 +702,10 @@ fun BatchPhotoRedactorScreen() {
                             scope.launch(Dispatchers.IO) {
                                 val bmp = when (selectionSource) {
                                     SelectionSource.IMAGES ->
-                                        loadSafeScaledBitmap(context, selectedUris[targetIdx], 1400)
+                                        loadSafeScaledBitmap(context, selectedUris[targetIdx], PREVIEW_MAX_DIMENSION)
                                     SelectionSource.DOCUMENT ->
                                         selectedDocUri?.let {
-                                            renderDocumentPageBitmap(context, it, targetIdx, 1400)
+                                            renderDocumentPageBitmap(context, it, targetIdx, PREVIEW_MAX_DIMENSION)
                                         }
                                     SelectionSource.NONE -> null
                                 }
@@ -722,6 +759,7 @@ fun BatchPhotoRedactorScreen() {
                 val urisSnapshot = selectedUris.toList()
                 val docUriSnapshot = selectedDocUri
                 val total = totalSelectedItems
+                val targetMaxDim = maxDimension
 
                 isProcessing = true
                 showProgressUi = true
@@ -738,21 +776,22 @@ fun BatchPhotoRedactorScreen() {
                     try {
                         for (index in 0 until total) {
                             var bmp: Bitmap? = null
-                            var keepForPreview = false
+                            var processed: Bitmap? = null
                             try {
                                 bmp = when (sourceSnapshot) {
                                     SelectionSource.IMAGES ->
-                                        loadSafeScaledBitmap(context, urisSnapshot[index], maxDimension = 1600)
+                                        loadSafeScaledBitmap(context, urisSnapshot[index], maxDimension = targetMaxDim)
                                     SelectionSource.DOCUMENT ->
                                         docUriSnapshot?.let {
-                                            renderDocumentPageBitmap(context, it, index, maxDimension = 1600)
+                                            renderDocumentPageBitmap(context, it, index, maxDimension = targetMaxDim)
                                         }
                                     SelectionSource.NONE -> null
                                 }
 
                                 if (bmp != null) {
-                                    val (processed, wordsInItem) =
+                                    val (redactedResult, wordsInItem) =
                                         redactBitmapSync(recognizer, bmp, activeFilters)
+                                    processed = redactedResult
                                     totalFilteredWords += wordsInItem
 
                                     val filename = "Redacted_${System.currentTimeMillis()}_${index + 1}.png"
@@ -761,22 +800,21 @@ fun BatchPhotoRedactorScreen() {
                                     }
 
                                     if (index == total - 1) {
-                                        keepForPreview = true
+                                        val smallPreview = createPreviewCopy(processed, PREVIEW_MAX_DIMENSION)
                                         withContext(Dispatchers.Main) {
                                             currentIndex = index
-                                            previewBitmap = processed
+                                            previewBitmap = smallPreview
                                         }
-                                    } else if (!processed.isRecycled) {
-                                        processed.recycle()
                                     }
                                 }
                             } catch (_: Exception) {
                                 // Skip unreadable item without aborting batch
                             } finally {
+                                processed?.let {
+                                    if (!it.isRecycled) it.recycle()
+                                }
                                 bmp?.let {
-                                    if (!keepForPreview && !it.isRecycled) {
-                                        it.recycle()
-                                    }
+                                    if (!it.isRecycled) it.recycle()
                                 }
                             }
 
