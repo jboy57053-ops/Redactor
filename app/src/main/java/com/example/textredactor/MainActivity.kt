@@ -70,6 +70,7 @@ private const val KEY_MODE_2 = "mode_2"
 private const val KEY_COLOR_2 = "color_2"
 
 private const val KEY_MAX_DIMENSION = "max_dimension"
+private const val KEY_PDF_IMAGE_RESOLUTION = "pdf_image_resolution"
 
 private const val MODE_SAL = "Sal Mode"
 private const val MODE_LETRA = "Letra Mode"
@@ -77,6 +78,7 @@ private const val MAX_SELECTED_PHOTOS = 85
 private const val PREVIEW_MAX_DIMENSION = 1000
 
 private val DIMENSION_PRESETS = listOf(1000, 1400, 1600, 2000)
+private val PDF_RESOLUTION_PRESETS = listOf(960, 1200, 1540, 1940, 2400)
 private val COLOR_OPTIONS = listOf("White", "Black", "Red", "Green", "Blue")
 
 private fun colorNameToAndroidColor(colorName: String): Int {
@@ -107,7 +109,8 @@ private data class FilterConfig(
 private data class SavedSettings(
     val f1: FilterConfig,
     val f2: FilterConfig,
-    val maxDimension: Int
+    val maxDimension: Int,
+    val pdfImageResolution: Int
 )
 
 private enum class SelectionSource {
@@ -152,10 +155,25 @@ private fun loadSavedPrefs(context: Context): SavedSettings {
     )
     val savedDim = prefs.getInt(KEY_MAX_DIMENSION, 1600)
     val validDim = if (savedDim in DIMENSION_PRESETS) savedDim else 1600
-    return SavedSettings(f1 = f1, f2 = f2, maxDimension = validDim)
+
+    val savedPdfRes = prefs.getInt(KEY_PDF_IMAGE_RESOLUTION, 1940)
+    val validPdfRes = if (savedPdfRes in PDF_RESOLUTION_PRESETS) savedPdfRes else 1940
+
+    return SavedSettings(
+        f1 = f1,
+        f2 = f2,
+        maxDimension = validDim,
+        pdfImageResolution = validPdfRes
+    )
 }
 
-private fun savePrefs(context: Context, f1: FilterConfig, f2: FilterConfig, maxDimension: Int) {
+private fun savePrefs(
+    context: Context,
+    f1: FilterConfig,
+    f2: FilterConfig,
+    maxDimension: Int,
+    pdfImageResolution: Int
+) {
     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         .edit()
         .putString(KEY_LETTERS_1, f1.letters)
@@ -171,6 +189,7 @@ private fun savePrefs(context: Context, f1: FilterConfig, f2: FilterConfig, maxD
         .putString(KEY_MODE_2, f2.mode)
         .putString(KEY_COLOR_2, f2.colorName)
         .putInt(KEY_MAX_DIMENSION, maxDimension)
+        .putInt(KEY_PDF_IMAGE_RESOLUTION, pdfImageResolution)
         .apply()
 }
 
@@ -323,6 +342,7 @@ fun BatchPhotoRedactorScreen() {
     var showOptions by remember { mutableStateOf(false) }
     var activeColorDialogTarget by remember { mutableStateOf<Int?>(null) }
     var maxDimension by remember { mutableStateOf(initial.maxDimension) }
+    var pdfImageResolution by remember { mutableStateOf(initial.pdfImageResolution) }
 
     var letters1 by remember { mutableStateOf(initial.f1.letters) }
     var ends1 by remember { mutableStateOf(initial.f1.endsWith) }
@@ -365,13 +385,15 @@ fun BatchPhotoRedactorScreen() {
         c2: Boolean = contains2,
         m2: String = mode2,
         col2: String = color2,
-        dim: Int = maxDimension
+        dim: Int = maxDimension,
+        pdfRes: Int = pdfImageResolution
     ) {
         savePrefs(
             context = context,
             f1 = FilterConfig(l1, e1, s1, c1, m1, col1),
             f2 = FilterConfig(l2, e2, s2, c2, m2, col2),
-            maxDimension = dim
+            maxDimension = dim,
+            pdfImageResolution = pdfRes
         )
     }
 
@@ -413,7 +435,7 @@ fun BatchPhotoRedactorScreen() {
                 try {
                     val pages = inspectDocumentPageCount(context, uri)
                     val firstPreview = if (pages > 0) {
-                        renderDocumentPageBitmap(context, uri, pageIndex = 0, maxDimension = PREVIEW_MAX_DIMENSION)
+                        renderDocumentPageBitmap(context, uri, pageIndex = 0, targetDimension = PREVIEW_MAX_DIMENSION)
                     } else {
                         null
                     }
@@ -482,6 +504,20 @@ fun BatchPhotoRedactorScreen() {
             shape = RoundedCornerShape(12.dp)
         ) {
             Text("Select PDF / PPTX")
+        }
+
+        OutlinedButton(
+            onClick = {
+                val currentIdx = PDF_RESOLUTION_PRESETS.indexOf(pdfImageResolution)
+                val nextRes = PDF_RESOLUTION_PRESETS[(currentIdx + 1) % PDF_RESOLUTION_PRESETS.size]
+                pdfImageResolution = nextRes
+                persistCurrent(pdfRes = nextRes)
+            },
+            enabled = !isProcessing,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Text("Image Resolution: $pdfImageResolution")
         }
 
         OutlinedButton(
@@ -760,6 +796,7 @@ fun BatchPhotoRedactorScreen() {
                 val docUriSnapshot = selectedDocUri
                 val total = totalSelectedItems
                 val targetMaxDim = maxDimension
+                val targetPdfRes = pdfImageResolution
 
                 isProcessing = true
                 showProgressUi = true
@@ -783,7 +820,7 @@ fun BatchPhotoRedactorScreen() {
                                         loadSafeScaledBitmap(context, urisSnapshot[index], maxDimension = targetMaxDim)
                                     SelectionSource.DOCUMENT ->
                                         docUriSnapshot?.let {
-                                            renderDocumentPageBitmap(context, it, index, maxDimension = targetMaxDim)
+                                            renderDocumentPageBitmap(context, it, index, targetDimension = targetPdfRes)
                                         }
                                     SelectionSource.NONE -> null
                                 }
@@ -952,14 +989,14 @@ private fun renderDocumentPageBitmap(
     context: Context,
     uri: Uri,
     pageIndex: Int,
-    maxDimension: Int
+    targetDimension: Int
 ): Bitmap? {
     return if (isPdfUri(context, uri)) {
-        renderPdfPage(context, uri, pageIndex, maxDimension)
+        renderPdfPage(context, uri, pageIndex, targetDimension)
     } else {
         val slides = extractPptxSlides(context, uri)
         val lines = slides.getOrNull(pageIndex) ?: return null
-        renderSlideToBitmap(lines, pageIndex + 1, maxDimension)
+        renderSlideToBitmap(lines, pageIndex + 1, targetDimension)
     }
 }
 
@@ -967,17 +1004,15 @@ private fun renderPdfPage(
     context: Context,
     uri: Uri,
     pageIndex: Int,
-    maxDimension: Int
+    targetDimension: Int
 ): Bitmap? {
     val pfd: ParcelFileDescriptor = context.contentResolver.openFileDescriptor(uri, "r") ?: return null
     pfd.use { descriptor ->
         PdfRenderer(descriptor).use { renderer ->
             if (pageIndex !in 0 until renderer.pageCount) return null
             renderer.openPage(pageIndex).use { page ->
-                val scale = minOf(
-                    1f,
-                    maxDimension.toFloat() / maxOf(page.width, page.height).toFloat()
-                )
+                val longestSide = maxOf(page.width, page.height).coerceAtLeast(1)
+                val scale = targetDimension.toFloat() / longestSide.toFloat()
                 val w = (page.width * scale).toInt().coerceAtLeast(1)
                 val h = (page.height * scale).toInt().coerceAtLeast(1)
                 val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
@@ -989,39 +1024,44 @@ private fun renderPdfPage(
     }
 }
 
-private fun renderSlideToBitmap(lines: List<String>, slideNumber: Int, maxDimension: Int): Bitmap {
-    val width = maxDimension
-    val height = (maxDimension * 9f / 16f).toInt().coerceAtLeast(600)
+private fun renderSlideToBitmap(lines: List<String>, slideNumber: Int, targetDimension: Int): Bitmap {
+    val width = targetDimension
+    val height = (targetDimension * 9f / 16f).toInt().coerceAtLeast(540)
+    val scaleFactor = targetDimension / 1600f
     val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(bmp)
     canvas.drawColor(Color.WHITE)
 
     val headerPaint = Paint().apply {
         color = Color.DKGRAY
-        textSize = 28f
+        textSize = 28f * scaleFactor
         isAntiAlias = true
     }
     val textPaint = Paint().apply {
         color = Color.BLACK
-        textSize = 38f
+        textSize = 38f * scaleFactor
         isAntiAlias = true
     }
 
-    canvas.drawText("Slide $slideNumber", 48f, 56f, headerPaint)
+    val margin = 48f * scaleFactor
+    canvas.drawText("Slide $slideNumber", margin, 56f * scaleFactor, headerPaint)
 
-    var y = 120f
-    val maxWidth = width - 96f
+    var y = 120f * scaleFactor
+    val maxWidth = width - (margin * 2f)
+    val lineStep = 52f * scaleFactor
+    val paraStep = 14f * scaleFactor
+
     for (line in lines) {
-        if (y > height - 48f) break
+        if (y > height - margin) break
         var start = 0
-        while (start < line.length && y <= height - 48f) {
+        while (start < line.length && y <= height - margin) {
             val count = textPaint.breakText(line, start, line.length, true, maxWidth, null)
             if (count <= 0) break
-            canvas.drawText(line, start, start + count, 48f, y, textPaint)
-            y += 52f
+            canvas.drawText(line, start, start + count, margin, y, textPaint)
+            y += lineStep
             start += count
         }
-        y += 14f
+        y += paraStep
     }
 
     return bmp
