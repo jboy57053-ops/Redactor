@@ -27,9 +27,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.slideInHorizontally
-import androidx.compose.animation.core.slideOutHorizontally
+import androidx.compose.animation.core.animateIntOffsetAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas as ComposeCanvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -53,8 +54,10 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.google.android.gms.tasks.Tasks
@@ -551,6 +554,7 @@ fun BatchPhotoRedactorScreen() {
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
     var isDrawerOpen by remember { mutableStateOf(false) }
+    var drawerWidthPx by remember { mutableIntStateOf(0) }
     var showAdvanceSettings by remember { mutableStateOf(false) }
     var countdownSeconds by remember { mutableStateOf<Int?>(null) }
     var activeColorDialogTarget by remember { mutableStateOf<Int?>(null) }
@@ -585,6 +589,16 @@ fun BatchPhotoRedactorScreen() {
         targetValue = progressFraction,
         animationSpec = tween(durationMillis = 500, easing = FastOutSlowInEasing),
         label = "page_progress_easing"
+    )
+
+    val targetOffsetX = if (isDrawerOpen) 0 else -(if (drawerWidthPx > 0) drawerWidthPx else 1200)
+    val animatedDrawerOffsetX by animateIntOffsetAsState(
+        targetValue = IntOffset(targetOffsetX, 0),
+        animationSpec = tween(
+            durationMillis = if (isDrawerOpen) 220 else 200,
+            easing = FastOutSlowInEasing
+        ),
+        label = "drawer_slide_offset"
     )
 
     val deletePermissionLauncher = rememberLauncherForActivityResult(
@@ -1100,7 +1114,11 @@ fun BatchPhotoRedactorScreen() {
             }
         }
 
-        if (isDrawerOpen) {
+        AnimatedVisibility(
+            visible = isDrawerOpen,
+            enter = fadeIn(animationSpec = tween(durationMillis = 180)),
+            exit = fadeOut(animationSpec = tween(durationMillis = 180))
+        ) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -1114,185 +1132,175 @@ fun BatchPhotoRedactorScreen() {
             )
         }
 
-        AnimatedVisibility(
-            visible = isDrawerOpen,
-            enter = slideInHorizontally(
-                initialOffsetX = { -it },
-                animationSpec = tween(durationMillis = 220)
-            ),
-            exit = slideOutHorizontally(
-                targetOffsetX = { -it },
-                animationSpec = tween(durationMillis = 200)
-            ),
-            modifier = Modifier.align(Alignment.CenterStart)
+        Surface(
+            modifier = Modifier
+                .align(Alignment.CenterStart)
+                .fillMaxHeight()
+                .fillMaxWidth(0.84f)
+                .onSizeChanged { drawerWidthPx = it.width }
+                .offset { animatedDrawerOffsetX }
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) {},
+            color = androidx.compose.ui.graphics.Color(0xFF151820),
+            tonalElevation = 8.dp
         ) {
-            Surface(
+            Column(
                 modifier = Modifier
-                    .fillMaxHeight()
-                    .fillMaxWidth(0.84f)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) {},
-                color = androidx.compose.ui.graphics.Color(0xFF151820),
-                tonalElevation = 8.dp
+                    .fillMaxSize()
+                    .padding(16.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(16.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        GearIconButton(
-                            onClick = { handleGearPressed() },
-                            enabled = true
+                    GearIconButton(
+                        onClick = { handleGearPressed() },
+                        enabled = true
+                    )
+                    if (countdownSeconds != null) {
+                        Text(
+                            text = "$countdownSeconds",
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = androidx.compose.ui.graphics.Color.White
                         )
-                        if (countdownSeconds != null) {
-                            Text(
-                                text = "$countdownSeconds",
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = androidx.compose.ui.graphics.Color.White
-                            )
-                        }
                     }
+                }
 
-                    Button(
-                        onClick = { closeDrawerImmediately() },
+                Button(
+                    onClick = { closeDrawerImmediately() },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Home")
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        val currentIdx = PDF_RESOLUTION_PRESETS.indexOf(pdfImageResolution)
+                        val nextRes = PDF_RESOLUTION_PRESETS[(currentIdx + 1) % PDF_RESOLUTION_PRESETS.size]
+                        pdfImageResolution = nextRes
+                        persistCurrent(pdfRes = nextRes)
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Image Resolution: $pdfImageResolution")
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        val currentIdx = DIMENSION_PRESETS.indexOf(maxDimension)
+                        val nextDim = DIMENSION_PRESETS[(currentIdx + 1) % DIMENSION_PRESETS.size]
+                        maxDimension = nextDim
+                        persistCurrent(dim = nextDim)
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("ChangeMaxDimension: $maxDimension")
+                }
+
+                if (showAdvanceSettings) {
+                    Surface(
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
+                        shape = RoundedCornerShape(14.dp),
+                        color = androidx.compose.ui.graphics.Color(0xFF1B1F29)
                     ) {
-                        Text("Home")
-                    }
-
-                    OutlinedButton(
-                        onClick = {
-                            val currentIdx = PDF_RESOLUTION_PRESETS.indexOf(pdfImageResolution)
-                            val nextRes = PDF_RESOLUTION_PRESETS[(currentIdx + 1) % PDF_RESOLUTION_PRESETS.size]
-                            pdfImageResolution = nextRes
-                            persistCurrent(pdfRes = nextRes)
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("Image Resolution: $pdfImageResolution")
-                    }
-
-                    OutlinedButton(
-                        onClick = {
-                            val currentIdx = DIMENSION_PRESETS.indexOf(maxDimension)
-                            val nextDim = DIMENSION_PRESETS[(currentIdx + 1) % DIMENSION_PRESETS.size]
-                            maxDimension = nextDim
-                            persistCurrent(dim = nextDim)
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("ChangeMaxDimension: $maxDimension")
-                    }
-
-                    if (showAdvanceSettings) {
-                        Surface(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(14.dp),
-                            color = androidx.compose.ui.graphics.Color(0xFF1B1F29)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                FilterEditorSection(
-                                    label = "Target 1",
-                                    letters = letters1,
-                                    onLettersChange = {
-                                        letters1 = it
-                                        persistCurrent(l1 = it)
-                                    },
-                                    endsWith = ends1,
-                                    startsWith = starts1,
-                                    contains = contains1,
-                                    onToggleEnds = {
-                                        val nextEnds = !ends1
-                                        val nextContains = if (nextEnds) false else contains1
-                                        ends1 = nextEnds
-                                        contains1 = nextContains
-                                        persistCurrent(e1 = nextEnds, c1 = nextContains)
-                                    },
-                                    onToggleStarts = {
-                                        val nextStarts = !starts1
-                                        val nextContains = if (nextStarts) false else contains1
-                                        starts1 = nextStarts
-                                        contains1 = nextContains
-                                        persistCurrent(s1 = nextStarts, c1 = nextContains)
-                                    },
-                                    onToggleContains = {
-                                        val nextContains = !contains1
-                                        val nextEnds = if (nextContains) false else ends1
-                                        val nextStarts = if (nextContains) false else starts1
-                                        contains1 = nextContains
-                                        ends1 = nextEnds
-                                        starts1 = nextStarts
-                                        persistCurrent(e1 = nextEnds, s1 = nextStarts, c1 = nextContains)
-                                    },
-                                    mode = mode1,
-                                    onModeChange = {
-                                        mode1 = it
-                                        persistCurrent(m1 = it)
-                                    },
-                                    onOpenColorDialog = { activeColorDialogTarget = 1 }
-                                )
+                            FilterEditorSection(
+                                label = "Target 1",
+                                letters = letters1,
+                                onLettersChange = {
+                                    letters1 = it
+                                    persistCurrent(l1 = it)
+                                },
+                                endsWith = ends1,
+                                startsWith = starts1,
+                                contains = contains1,
+                                onToggleEnds = {
+                                    val nextEnds = !ends1
+                                    val nextContains = if (nextEnds) false else contains1
+                                    ends1 = nextEnds
+                                    contains1 = nextContains
+                                    persistCurrent(e1 = nextEnds, c1 = nextContains)
+                                },
+                                onToggleStarts = {
+                                    val nextStarts = !starts1
+                                    val nextContains = if (nextStarts) false else contains1
+                                    starts1 = nextStarts
+                                    contains1 = nextContains
+                                    persistCurrent(s1 = nextStarts, c1 = nextContains)
+                                },
+                                onToggleContains = {
+                                    val nextContains = !contains1
+                                    val nextEnds = if (nextContains) false else ends1
+                                    val nextStarts = if (nextContains) false else starts1
+                                    contains1 = nextContains
+                                    ends1 = nextEnds
+                                    starts1 = nextStarts
+                                    persistCurrent(e1 = nextEnds, s1 = nextStarts, c1 = nextContains)
+                                },
+                                mode = mode1,
+                                onModeChange = {
+                                    mode1 = it
+                                    persistCurrent(m1 = it)
+                                },
+                                onOpenColorDialog = { activeColorDialogTarget = 1 }
+                            )
 
-                                HorizontalDivider(color = androidx.compose.ui.graphics.Color(0xFF2D3340))
+                            HorizontalDivider(color = androidx.compose.ui.graphics.Color(0xFF2D3340))
 
-                                FilterEditorSection(
-                                    label = "Target 2",
-                                    letters = letters2,
-                                    onLettersChange = {
-                                        letters2 = it
-                                        persistCurrent(l2 = it)
-                                    },
-                                    endsWith = ends2,
-                                    startsWith = starts2,
-                                    contains = contains2,
-                                    onToggleEnds = {
-                                        val nextEnds = !ends2
-                                        val nextContains = if (nextEnds) false else contains2
-                                        ends2 = nextEnds
-                                        contains2 = nextContains
-                                        persistCurrent(e2 = nextEnds, c2 = nextContains)
-                                    },
-                                    onToggleStarts = {
-                                        val nextStarts = !starts2
-                                        val nextContains = if (nextStarts) false else contains2
-                                        starts2 = nextStarts
-                                        contains2 = nextContains
-                                        persistCurrent(s2 = nextStarts, c2 = nextContains)
-                                    },
-                                    onToggleContains = {
-                                        val nextContains = !contains2
-                                        val nextEnds = if (nextContains) false else ends2
-                                        val nextStarts = if (nextContains) false else starts2
-                                        contains2 = nextContains
-                                        ends2 = nextEnds
-                                        starts2 = nextStarts
-                                        persistCurrent(e2 = nextEnds, s2 = nextStarts, c2 = nextContains)
-                                    },
-                                    mode = mode2,
-                                    onModeChange = {
-                                        mode2 = it
-                                        persistCurrent(m2 = it)
-                                    },
-                                    onOpenColorDialog = { activeColorDialogTarget = 2 }
-                                )
-                            }
+                            FilterEditorSection(
+                                label = "Target 2",
+                                letters = letters2,
+                                onLettersChange = {
+                                    letters2 = it
+                                    persistCurrent(l2 = it)
+                                },
+                                endsWith = ends2,
+                                startsWith = starts2,
+                                contains = contains2,
+                                onToggleEnds = {
+                                    val nextEnds = !ends2
+                                    val nextContains = if (nextEnds) false else contains2
+                                    ends2 = nextEnds
+                                    contains2 = nextContains
+                                    persistCurrent(e2 = nextEnds, c2 = nextContains)
+                                },
+                                onToggleStarts = {
+                                    val nextStarts = !starts2
+                                    val nextContains = if (nextStarts) false else contains2
+                                    starts2 = nextStarts
+                                    contains2 = nextContains
+                                    persistCurrent(s2 = nextStarts, c2 = nextContains)
+                                },
+                                onToggleContains = {
+                                    val nextContains = !contains2
+                                    val nextEnds = if (nextContains) false else ends2
+                                    val nextStarts = if (nextContains) false else starts2
+                                    contains2 = nextContains
+                                    ends2 = nextEnds
+                                    starts2 = nextStarts
+                                    persistCurrent(e2 = nextEnds, s2 = nextStarts, c2 = nextContains)
+                                },
+                                mode = mode2,
+                                onModeChange = {
+                                    mode2 = it
+                                    persistCurrent(m2 = it)
+                                },
+                                onOpenColorDialog = { activeColorDialogTarget = 2 }
+                            )
                         }
                     }
                 }
