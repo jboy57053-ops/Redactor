@@ -1,5 +1,6 @@
 package com.example.textredactor
 
+import android.app.Activity
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
@@ -20,19 +21,15 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.slideInHorizontally
+import androidx.compose.animation.core.slideOutHorizontally
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.Canvas as ComposeCanvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -262,13 +259,14 @@ private fun GearIconButton(
     onClick: () -> Unit,
     enabled: Boolean
 ) {
-    OutlinedButton(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp)
+    Box(
+        modifier = Modifier
+            .size(44.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
     ) {
-        ComposeCanvas(modifier = Modifier.size(22.dp)) {
+        ComposeCanvas(modifier = Modifier.size(24.dp)) {
             val cx = size.width / 2f
             val cy = size.height / 2f
             val outerR = size.minDimension * 0.34f
@@ -309,18 +307,35 @@ private fun GearIconButton(
 @Composable
 private fun WavyProgressIndicator(
     progress: Float,
+    isActiveWave: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "wave_motion")
-    val phase by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = (2.0 * PI).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 900, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "wave_phase"
+    val speedFactor by animateFloatAsState(
+        targetValue = if (isActiveWave) 1f else 0f,
+        animationSpec = tween(durationMillis = 1000, easing = FastOutSlowInEasing),
+        label = "wave_speed_1s_easing"
     )
+    val amplitudeFactor by animateFloatAsState(
+        targetValue = if (isActiveWave) 1f else 0f,
+        animationSpec = tween(durationMillis = 1000, easing = FastOutSlowInEasing),
+        label = "wave_amplitude_1s_easing"
+    )
+
+    var phase by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(Unit) {
+        var lastNanos = 0L
+        val baseRadiansPerSecond = (2.0 * PI * 1.15).toFloat()
+        while (true) {
+            withFrameNanos { frameNanos ->
+                if (lastNanos != 0L) {
+                    val dtSeconds = ((frameNanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                    phase = (phase + dtSeconds * baseRadiansPerSecond * speedFactor) % (2.0 * PI).toFloat()
+                }
+                lastNanos = frameNanos
+            }
+        }
+    }
 
     val clampedProgress = progress.coerceIn(0f, 1f)
 
@@ -341,7 +356,8 @@ private fun WavyProgressIndicator(
         }
 
         if (activeW > 1f) {
-            val waveAmp = (h * 0.24f).coerceAtLeast(2.5f)
+            val baseAmp = (h * 0.24f).coerceAtLeast(2.5f)
+            val waveAmp = baseAmp * amplitudeFactor
             val wavelength = 28.dp.toPx().coerceAtLeast(14f)
             val path = Path()
             val steps = ((activeW / 3f).toInt()).coerceAtLeast(4)
@@ -502,14 +518,21 @@ private fun createPreviewCopy(source: Bitmap, maxDimension: Int): Bitmap {
     return Bitmap.createScaledBitmap(source, targetW, targetH, true)
 }
 
-private fun tryDeleteOriginalImage(context: Context, uri: Uri) {
-    try {
+private fun tryDeleteDirectly(context: Context, uri: Uri): Boolean {
+    return try {
         val deleted = context.contentResolver.delete(uri, null, null)
-        if (deleted <= 0 && DocumentsContract.isDocumentUri(context, uri)) {
+        if (deleted > 0) {
+            true
+        } else if (DocumentsContract.isDocumentUri(context, uri)) {
             DocumentsContract.deleteDocument(context.contentResolver, uri)
+            true
+        } else {
+            false
         }
+    } catch (_: SecurityException) {
+        false
     } catch (_: Exception) {
-        // Ignore if Scoped Storage restricts deleting this specific URI
+        false
     }
 }
 
@@ -534,6 +557,7 @@ fun BatchPhotoRedactorScreen() {
     var maxDimension by remember { mutableStateOf(initial.maxDimension) }
     var pdfImageResolution by remember { mutableStateOf(initial.pdfImageResolution) }
     var autoDeleteOriginal by remember { mutableStateOf(initial.autoDeleteOriginal) }
+    var pendingDeleteUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
 
     var letters1 by remember { mutableStateOf(initial.f1.letters) }
     var ends1 by remember { mutableStateOf(initial.f1.endsWith) }
@@ -562,6 +586,22 @@ fun BatchPhotoRedactorScreen() {
         animationSpec = tween(durationMillis = 500, easing = FastOutSlowInEasing),
         label = "page_progress_easing"
     )
+
+    val deletePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val toRemove = pendingDeleteUris
+        pendingDeleteUris = emptyList()
+        if (result.resultCode == Activity.RESULT_OK && toRemove.isNotEmpty()) {
+            selectedUris = selectedUris.filterNot { it in toRemove }
+            if (selectedUris.isEmpty() && selectionSource == SelectionSource.IMAGES) {
+                selectionSource = SelectionSource.NONE
+                previewBitmap = null
+                currentIndex = 0
+            }
+            Toast.makeText(context, "Original images deleted", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     val totalSelectedItems = when (selectionSource) {
         SelectionSource.IMAGES -> selectedUris.size
@@ -751,6 +791,7 @@ fun BatchPhotoRedactorScreen() {
                 ) {
                     WavyProgressIndicator(
                         progress = animatedProgressFraction,
+                        isActiveWave = isProcessing,
                         modifier = Modifier.fillMaxWidth()
                     )
                     Row(
@@ -908,6 +949,8 @@ fun BatchPhotoRedactorScreen() {
 
                     scope.launch(Dispatchers.IO) {
                         var totalFilteredWords = 0
+                        val directlyDeletedUris = mutableListOf<Uri>()
+                        val needsPermissionUris = mutableListOf<Uri>()
                         val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
 
                         try {
@@ -937,7 +980,12 @@ fun BatchPhotoRedactorScreen() {
                                         }
 
                                         if (shouldDeleteOriginals && index in urisSnapshot.indices) {
-                                            tryDeleteOriginalImage(context, urisSnapshot[index])
+                                            val sourceUri = urisSnapshot[index]
+                                            if (tryDeleteDirectly(context, sourceUri)) {
+                                                directlyDeletedUris.add(sourceUri)
+                                            } else {
+                                                needsPermissionUris.add(sourceUri)
+                                            }
                                         }
 
                                         if (index == total - 1) {
@@ -972,8 +1020,29 @@ fun BatchPhotoRedactorScreen() {
 
                             withContext(Dispatchers.Main) {
                                 if (shouldDeleteOriginals) {
-                                    selectedUris = emptyList()
-                                    selectionSource = SelectionSource.NONE
+                                    val remaining = selectedUris.filterNot { it in directlyDeletedUris }
+                                    selectedUris = remaining
+                                    if (remaining.isEmpty()) {
+                                        selectionSource = SelectionSource.NONE
+                                    }
+                                    if (needsPermissionUris.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                        try {
+                                            val deleteIntent = MediaStore.createDeleteRequest(
+                                                context.contentResolver,
+                                                needsPermissionUris
+                                            )
+                                            pendingDeleteUris = needsPermissionUris.toList()
+                                            deletePermissionLauncher.launch(
+                                                IntentSenderRequest.Builder(deleteIntent.intentSender).build()
+                                            )
+                                        } catch (_: Exception) {
+                                            Toast.makeText(
+                                                context,
+                                                "Could not request delete permission for original images",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    }
                                 }
                                 summaryResultText = "$totalFilteredWords Words have been filtered"
                             }
@@ -1075,26 +1144,31 @@ fun BatchPhotoRedactorScreen() {
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        GearIconButton(
+                            onClick = { handleGearPressed() },
+                            enabled = true
+                        )
+                        if (countdownSeconds != null) {
+                            Text(
+                                text = "$countdownSeconds",
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = androidx.compose.ui.graphics.Color.White
+                            )
+                        }
+                    }
+
                     Button(
                         onClick = { closeDrawerImmediately() },
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp)
                     ) {
                         Text("Home")
-                    }
-
-                    GearIconButton(
-                        onClick = { handleGearPressed() },
-                        enabled = true
-                    )
-
-                    if (countdownSeconds != null) {
-                        Text(
-                            text = "$countdownSeconds",
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = androidx.compose.ui.graphics.Color.White
-                        )
                     }
 
                     OutlinedButton(
