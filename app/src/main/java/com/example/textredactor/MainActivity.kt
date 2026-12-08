@@ -7,6 +7,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
@@ -14,6 +15,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -22,9 +24,16 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.slideInHorizontally
+import androidx.compose.animation.core.slideOutHorizontally
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.Canvas as ComposeCanvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -42,7 +51,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -55,6 +67,7 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.xmlpull.v1.XmlPullParser
@@ -62,6 +75,9 @@ import org.xmlpull.v1.XmlPullParserFactory
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.util.zip.ZipInputStream
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 
 private const val PREFS_NAME = "text_redactor_prefs"
 
@@ -81,6 +97,7 @@ private const val KEY_COLOR_2 = "color_2"
 
 private const val KEY_MAX_DIMENSION = "max_dimension"
 private const val KEY_PDF_IMAGE_RESOLUTION = "pdf_image_resolution"
+private const val KEY_AUTO_DELETE_ORIGINAL = "auto_delete_original"
 
 private const val MODE_SAL = "Sal Mode"
 private const val MODE_LETRA = "Letra Mode"
@@ -120,7 +137,8 @@ private data class SavedSettings(
     val f1: FilterConfig,
     val f2: FilterConfig,
     val maxDimension: Int,
-    val pdfImageResolution: Int
+    val pdfImageResolution: Int,
+    val autoDeleteOriginal: Boolean
 )
 
 private enum class SelectionSource {
@@ -169,11 +187,14 @@ private fun loadSavedPrefs(context: Context): SavedSettings {
     val savedPdfRes = prefs.getInt(KEY_PDF_IMAGE_RESOLUTION, 2100)
     val validPdfRes = if (savedPdfRes in PDF_RESOLUTION_PRESETS) savedPdfRes else 2100
 
+    val autoDelete = prefs.getBoolean(KEY_AUTO_DELETE_ORIGINAL, false)
+
     return SavedSettings(
         f1 = f1,
         f2 = f2,
         maxDimension = validDim,
-        pdfImageResolution = validPdfRes
+        pdfImageResolution = validPdfRes,
+        autoDeleteOriginal = autoDelete
     )
 }
 
@@ -182,7 +203,8 @@ private fun savePrefs(
     f1: FilterConfig,
     f2: FilterConfig,
     maxDimension: Int,
-    pdfImageResolution: Int
+    pdfImageResolution: Int,
+    autoDeleteOriginal: Boolean
 ) {
     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         .edit()
@@ -200,6 +222,7 @@ private fun savePrefs(
         .putString(KEY_COLOR_2, f2.colorName)
         .putInt(KEY_MAX_DIMENSION, maxDimension)
         .putInt(KEY_PDF_IMAGE_RESOLUTION, pdfImageResolution)
+        .putBoolean(KEY_AUTO_DELETE_ORIGINAL, autoDeleteOriginal)
         .apply()
 }
 
@@ -230,6 +253,118 @@ private fun ThreeBarsMenuButton(
                     cornerRadius = radius
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun GearIconButton(
+    onClick: () -> Unit,
+    enabled: Boolean
+) {
+    OutlinedButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp)
+    ) {
+        ComposeCanvas(modifier = Modifier.size(22.dp)) {
+            val cx = size.width / 2f
+            val cy = size.height / 2f
+            val outerR = size.minDimension * 0.34f
+            val innerR = size.minDimension * 0.14f
+            val toothLen = size.minDimension * 0.13f
+            val toothWidth = size.minDimension * 0.15f
+            val color = androidx.compose.ui.graphics.Color.White
+
+            for (i in 0 until 8) {
+                val angle = (i * 45.0) * (PI / 180.0)
+                val cosA = cos(angle).toFloat()
+                val sinA = sin(angle).toFloat()
+                val tx = cx + cosA * (outerR + toothLen * 0.35f)
+                val ty = cy + sinA * (outerR + toothLen * 0.35f)
+                drawCircle(
+                    color = color,
+                    radius = toothWidth * 0.55f,
+                    center = Offset(tx, ty)
+                )
+            }
+
+            drawCircle(
+                color = color,
+                radius = outerR,
+                center = Offset(cx, cy),
+                style = Stroke(width = size.minDimension * 0.12f)
+            )
+            drawCircle(
+                color = color,
+                radius = innerR,
+                center = Offset(cx, cy),
+                style = Stroke(width = size.minDimension * 0.1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun WavyProgressIndicator(
+    progress: Float,
+    modifier: Modifier = Modifier
+) {
+    val infiniteTransition = rememberInfiniteTransition(label = "wave_motion")
+    val phase by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = (2.0 * PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 850, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "wave_phase"
+    )
+
+    val clampedProgress = progress.coerceIn(0f, 1f)
+
+    ComposeCanvas(modifier = modifier.height(22.dp)) {
+        val w = size.width
+        val h = size.height
+        val midY = h / 2f
+        val activeW = w * clampedProgress
+
+        // Track background
+        drawLine(
+            color = androidx.compose.ui.graphics.Color(0xFF282E3B),
+            start = Offset(0f, midY),
+            end = Offset(w, midY),
+            strokeWidth = 5.dp.toPx(),
+            cap = StrokeCap.Round
+        )
+
+        if (activeW > 1f) {
+            val waveAmp = (h * 0.28f).coerceAtLeast(2f)
+            val wavelength = 34.dp.toPx().coerceAtLeast(16f)
+            val path = androidx.compose.ui.graphics.Path()
+            val steps = ((activeW / 4f).toInt()).coerceAtLeast(2)
+
+            for (s in 0..steps) {
+                val x = (activeW * s) / steps.toFloat()
+                val theta = ((2.0 * PI * x) / wavelength) - phase
+                val y = midY + (sin(theta).toFloat() * waveAmp)
+                if (s == 0) {
+                    path.moveTo(x, y)
+                } else {
+                    path.lineTo(x, y)
+                }
+            }
+
+            drawPath(
+                path = path,
+                color = androidx.compose.ui.graphics.Color(0xFF7AA2F7),
+                style = Stroke(
+                    width = 3.5.dp.toPx(),
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round
+                )
+            )
         }
     }
 }
@@ -366,6 +501,17 @@ private fun createPreviewCopy(source: Bitmap, maxDimension: Int): Bitmap {
     return Bitmap.createScaledBitmap(source, targetW, targetH, true)
 }
 
+private fun tryDeleteOriginalImage(context: Context, uri: Uri) {
+    try {
+        val deleted = context.contentResolver.delete(uri, null, null)
+        if (deleted <= 0 && DocumentsContract.isDocumentUri(context, uri)) {
+            DocumentsContract.deleteDocument(context.contentResolver, uri)
+        }
+    } catch (_: Exception) {
+        // Ignore if Scoped Storage restricts deleting this specific URI
+    }
+}
+
 @Composable
 fun BatchPhotoRedactorScreen() {
     val context = LocalContext.current
@@ -382,9 +528,11 @@ fun BatchPhotoRedactorScreen() {
 
     var isDrawerOpen by remember { mutableStateOf(false) }
     var showAdvanceSettings by remember { mutableStateOf(false) }
+    var countdownSeconds by remember { mutableStateOf<Int?>(null) }
     var activeColorDialogTarget by remember { mutableStateOf<Int?>(null) }
     var maxDimension by remember { mutableStateOf(initial.maxDimension) }
     var pdfImageResolution by remember { mutableStateOf(initial.pdfImageResolution) }
+    var autoDeleteOriginal by remember { mutableStateOf(initial.autoDeleteOriginal) }
 
     var letters1 by remember { mutableStateOf(initial.f1.letters) }
     var ends1 by remember { mutableStateOf(initial.f1.endsWith) }
@@ -408,6 +556,12 @@ fun BatchPhotoRedactorScreen() {
     var showProgressUi by remember { mutableStateOf(false) }
     var summaryResultText by remember { mutableStateOf("") }
 
+    val animatedProgressFraction by animateFloatAsState(
+        targetValue = progressFraction,
+        animationSpec = tween(durationMillis = 500, easing = FastOutSlowInEasing),
+        label = "page_progress_easing"
+    )
+
     val totalSelectedItems = when (selectionSource) {
         SelectionSource.IMAGES -> selectedUris.size
         SelectionSource.DOCUMENT -> docPageCount
@@ -428,15 +582,45 @@ fun BatchPhotoRedactorScreen() {
         m2: String = mode2,
         col2: String = color2,
         dim: Int = maxDimension,
-        pdfRes: Int = pdfImageResolution
+        pdfRes: Int = pdfImageResolution,
+        autoDel: Boolean = autoDeleteOriginal
     ) {
         savePrefs(
             context = context,
             f1 = FilterConfig(l1, e1, s1, c1, m1, col1),
             f2 = FilterConfig(l2, e2, s2, c2, m2, col2),
             maxDimension = dim,
-            pdfImageResolution = pdfRes
+            pdfImageResolution = pdfRes,
+            autoDeleteOriginal = autoDel
         )
+    }
+
+    LaunchedEffect(countdownSeconds) {
+        val currentCount = countdownSeconds ?: return@LaunchedEffect
+        if (currentCount > 0) {
+            delay(1000L)
+            if (countdownSeconds == currentCount) {
+                countdownSeconds = currentCount - 1
+            }
+        } else {
+            countdownSeconds = null
+            showAdvanceSettings = true
+        }
+    }
+
+    fun handleGearPressed() {
+        if (showAdvanceSettings) {
+            showAdvanceSettings = false
+            countdownSeconds = null
+        } else if (countdownSeconds == null) {
+            countdownSeconds = 2
+        }
+    }
+
+    fun closeDrawerImmediately() {
+        countdownSeconds = null
+        showAdvanceSettings = false
+        isDrawerOpen = false
     }
 
     if (activeColorDialogTarget != null) {
@@ -564,12 +748,9 @@ fun BatchPhotoRedactorScreen() {
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    LinearProgressIndicator(
-                        progress = progressFraction,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(8.dp)
-                            .clip(RoundedCornerShape(4.dp))
+                    WavyProgressIndicator(
+                        progress = animatedProgressFraction,
+                        modifier = Modifier.fillMaxWidth()
                     )
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -714,6 +895,7 @@ fun BatchPhotoRedactorScreen() {
                     val total = totalSelectedItems
                     val targetMaxDim = maxDimension
                     val targetPdfRes = pdfImageResolution
+                    val shouldDeleteOriginals = autoDeleteOriginal && sourceSnapshot == SelectionSource.IMAGES
 
                     isProcessing = true
                     showProgressUi = true
@@ -753,6 +935,10 @@ fun BatchPhotoRedactorScreen() {
                                             processed.compress(Bitmap.CompressFormat.PNG, 100, out)
                                         }
 
+                                        if (shouldDeleteOriginals && index in urisSnapshot.indices) {
+                                            tryDeleteOriginalImage(context, urisSnapshot[index])
+                                        }
+
                                         if (index == total - 1) {
                                             val smallPreview = createPreviewCopy(processed, PREVIEW_MAX_DIMENSION)
                                             withContext(Dispatchers.Main) {
@@ -784,6 +970,10 @@ fun BatchPhotoRedactorScreen() {
                             }
 
                             withContext(Dispatchers.Main) {
+                                if (shouldDeleteOriginals) {
+                                    selectedUris = emptyList()
+                                    selectionSource = SelectionSource.NONE
+                                }
                                 summaryResultText = "$totalFilteredWords Words have been filtered"
                             }
                         } catch (e: Exception) {
@@ -805,6 +995,31 @@ fun BatchPhotoRedactorScreen() {
                 Text(if (isProcessing) "Processing..." else "Redact ($totalSelectedItems)")
             }
 
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = !isProcessing) {
+                        val next = !autoDeleteOriginal
+                        autoDeleteOriginal = next
+                        persistCurrent(autoDel = next)
+                    },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Checkbox(
+                    checked = autoDeleteOriginal,
+                    enabled = !isProcessing,
+                    onCheckedChange = { checked ->
+                        autoDeleteOriginal = checked
+                        persistCurrent(autoDel = checked)
+                    }
+                )
+                Text(
+                    text = "Auto delete original media",
+                    color = androidx.compose.ui.graphics.Color.White,
+                    fontSize = 14.sp
+                )
+            }
+
             if (summaryResultText.isNotEmpty()) {
                 Text(
                     text = summaryResultText,
@@ -824,7 +1039,7 @@ fun BatchPhotoRedactorScreen() {
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
                     ) {
-                        isDrawerOpen = false
+                        closeDrawerImmediately()
                     }
             )
         }
@@ -860,22 +1075,25 @@ fun BatchPhotoRedactorScreen() {
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Button(
-                        onClick = {
-                            showAdvanceSettings = false
-                            isDrawerOpen = false
-                        },
+                        onClick = { closeDrawerImmediately() },
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(12.dp)
                     ) {
                         Text("Home")
                     }
 
-                    OutlinedButton(
-                        onClick = { showAdvanceSettings = !showAdvanceSettings },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("Advance Settings")
+                    GearIconButton(
+                        onClick = { handleGearPressed() },
+                        enabled = true
+                    )
+
+                    if (countdownSeconds != null) {
+                        Text(
+                            text = "$countdownSeconds",
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = androidx.compose.ui.graphics.Color.White
+                        )
                     }
 
                     OutlinedButton(
