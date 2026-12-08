@@ -7,7 +7,6 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageDecoder
 import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
@@ -31,9 +30,9 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.slideInHorizontally
-import androidx.compose.animation.core.slideOutHorizontally
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.Canvas as ComposeCanvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -51,6 +50,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
@@ -316,7 +316,7 @@ private fun WavyProgressIndicator(
         initialValue = 0f,
         targetValue = (2.0 * PI).toFloat(),
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 850, easing = LinearEasing),
+            animation = tween(durationMillis = 900, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "wave_phase"
@@ -324,26 +324,27 @@ private fun WavyProgressIndicator(
 
     val clampedProgress = progress.coerceIn(0f, 1f)
 
-    ComposeCanvas(modifier = modifier.height(22.dp)) {
+    ComposeCanvas(modifier = modifier.height(24.dp)) {
         val w = size.width
         val h = size.height
         val midY = h / 2f
         val activeW = w * clampedProgress
 
-        // Track background
-        drawLine(
-            color = androidx.compose.ui.graphics.Color(0xFF282E3B),
-            start = Offset(0f, midY),
-            end = Offset(w, midY),
-            strokeWidth = 5.dp.toPx(),
-            cap = StrokeCap.Round
-        )
+        if (activeW < w - 1f) {
+            drawLine(
+                color = androidx.compose.ui.graphics.Color(0xFF28312E),
+                start = Offset(activeW.coerceAtLeast(0f), midY),
+                end = Offset(w, midY),
+                strokeWidth = 3.dp.toPx(),
+                cap = StrokeCap.Round
+            )
+        }
 
         if (activeW > 1f) {
-            val waveAmp = (h * 0.28f).coerceAtLeast(2f)
-            val wavelength = 34.dp.toPx().coerceAtLeast(16f)
-            val path = androidx.compose.ui.graphics.Path()
-            val steps = ((activeW / 4f).toInt()).coerceAtLeast(2)
+            val waveAmp = (h * 0.24f).coerceAtLeast(2.5f)
+            val wavelength = 28.dp.toPx().coerceAtLeast(14f)
+            val path = Path()
+            val steps = ((activeW / 3f).toInt()).coerceAtLeast(4)
 
             for (s in 0..steps) {
                 val x = (activeW * s) / steps.toFloat()
@@ -358,9 +359,9 @@ private fun WavyProgressIndicator(
 
             drawPath(
                 path = path,
-                color = androidx.compose.ui.graphics.Color(0xFF7AA2F7),
+                color = androidx.compose.ui.graphics.Color(0xFFFF7A66),
                 style = Stroke(
-                    width = 3.5.dp.toPx(),
+                    width = 4.dp.toPx(),
                     cap = StrokeCap.Round,
                     join = StrokeJoin.Round
                 )
