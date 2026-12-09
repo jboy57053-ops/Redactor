@@ -1,6 +1,7 @@
 package com.example.textredactor
 
 import android.app.Activity
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
@@ -521,14 +522,48 @@ private fun createPreviewCopy(source: Bitmap, maxDimension: Int): Bitmap {
     return Bitmap.createScaledBitmap(source, targetW, targetH, true)
 }
 
+private fun resolveMediaStoreImageUri(context: Context, uri: Uri): Uri {
+    if (uri.authority == MediaStore.AUTHORITY && !uri.path.orEmpty().contains("/picker/")) {
+        return uri
+    }
+
+    val lastSegment = uri.lastPathSegment.orEmpty()
+    val numericId = lastSegment.substringAfterLast(':').toLongOrNull()
+    if (numericId != null) {
+        return ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, numericId)
+    }
+
+    try {
+        context.contentResolver.query(
+            uri,
+            arrayOf(MediaStore.Images.Media._ID),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idIdx = cursor.getColumnIndex(MediaStore.Images.Media._ID)
+                if (idIdx != -1) {
+                    val id = cursor.getLong(idIdx)
+                    return ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                }
+            }
+        }
+    } catch (_: Exception) {
+        // Fallback to original URI
+    }
+
+    return uri
+}
+
 private fun tryDeleteDirectly(context: Context, uri: Uri): Boolean {
+    val targetUri = resolveMediaStoreImageUri(context, uri)
     return try {
-        val deleted = context.contentResolver.delete(uri, null, null)
+        val deleted = context.contentResolver.delete(targetUri, null, null)
         if (deleted > 0) {
             true
         } else if (DocumentsContract.isDocumentUri(context, uri)) {
             DocumentsContract.deleteDocument(context.contentResolver, uri)
-            true
         } else {
             false
         }
@@ -998,7 +1033,7 @@ fun BatchPhotoRedactorScreen() {
                                             if (tryDeleteDirectly(context, sourceUri)) {
                                                 directlyDeletedUris.add(sourceUri)
                                             } else {
-                                                needsPermissionUris.add(sourceUri)
+                                                needsPermissionUris.add(resolveMediaStoreImageUri(context, sourceUri))
                                             }
                                         }
 
@@ -1039,21 +1074,22 @@ fun BatchPhotoRedactorScreen() {
                                     if (remaining.isEmpty()) {
                                         selectionSource = SelectionSource.NONE
                                     }
-                                    if (needsPermissionUris.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                    val distinctToDelete = needsPermissionUris.distinct()
+                                    if (distinctToDelete.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                                         try {
                                             val deleteIntent = MediaStore.createDeleteRequest(
                                                 context.contentResolver,
-                                                needsPermissionUris
+                                                distinctToDelete
                                             )
-                                            pendingDeleteUris = needsPermissionUris.toList()
+                                            pendingDeleteUris = urisSnapshot.toList()
                                             deletePermissionLauncher.launch(
                                                 IntentSenderRequest.Builder(deleteIntent.intentSender).build()
                                             )
-                                        } catch (_: Exception) {
+                                        } catch (e: Exception) {
                                             Toast.makeText(
                                                 context,
-                                                "Could not request delete permission for original images",
-                                                Toast.LENGTH_SHORT
+                                                "Delete prompt failed: ${e.localizedMessage}",
+                                                Toast.LENGTH_LONG
                                             ).show()
                                         }
                                     }
