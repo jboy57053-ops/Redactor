@@ -5,8 +5,11 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
+import android.widget.Toast
 import androidx.annotation.RequiresApi
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
@@ -26,18 +29,29 @@ object LatestScreenCapture {
 class ScreenRedactorAccessibilityService : AccessibilityService() {
 
     private val captureExecutor = Executors.newSingleThreadExecutor()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var buttonCallback: AccessibilityButtonController.AccessibilityButtonCallback? = null
+
+    private fun showToast(message: String) {
+        mainHandler.post {
+            Toast.makeText(applicationContext, message, Toast.LENGTH_SHORT).show()
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val callback = object : AccessibilityButtonController.AccessibilityButtonCallback() {
                 override fun onClicked(controller: AccessibilityButtonController) {
-                    triggerScreenRedaction(Display.DEFAULT_DISPLAY)
+                    try {
+                        triggerScreenRedaction(Display.DEFAULT_DISPLAY)
+                    } catch (t: Throwable) {
+                        showToast("Screen redaction failed: ${t.localizedMessage ?: t.javaClass.simpleName}")
+                    }
                 }
             }
             buttonCallback = callback
-            accessibilityButtonController.registerAccessibilityButtonCallback(callback)
+            accessibilityButtonController.registerAccessibilityButtonCallback(callback, mainHandler)
         }
     }
 
@@ -59,67 +73,102 @@ class ScreenRedactorAccessibilityService : AccessibilityService() {
                     var hwBitmap: Bitmap? = null
                     var capturedBitmap: Bitmap? = null
                     var redactedBitmap: Bitmap? = null
+                    var recognizer: com.google.mlkit.vision.text.TextRecognizer? = null
 
                     try {
-                        hwBitmap = Bitmap.wrapHardwareBuffer(
-                            screenshot.hardwareBuffer,
-                            screenshot.colorSpace
-                        )
+                        val colorSpace = screenshot.colorSpace
+                        hwBitmap = try {
+                            if (colorSpace != null) {
+                                Bitmap.wrapHardwareBuffer(screenshot.hardwareBuffer, colorSpace)
+                            } else {
+                                Bitmap.wrapHardwareBuffer(
+                                    screenshot.hardwareBuffer,
+                                    android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB)
+                                )
+                            }
+                        } catch (_: Throwable) {
+                            null
+                        }
+
                         if (hwBitmap != null) {
                             capturedBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, true)
                         }
+                    } catch (t: Throwable) {
+                        showToast("Screenshot read failed: ${t.localizedMessage ?: t.javaClass.simpleName}")
+                        return
                     } finally {
                         try {
                             screenshot.hardwareBuffer.close()
-                        } catch (_: Exception) {
+                        } catch (_: Throwable) {
                         }
                         if (hwBitmap != null && !hwBitmap.isRecycled) {
                             hwBitmap.recycle()
                         }
                     }
 
-                    val source = capturedBitmap ?: return
-                    val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                    val source = capturedBitmap
+                    if (source == null) {
+                        showToast("Could not decode screenshot")
+                        return
+                    }
 
                     try {
                         val saved = loadSavedPrefs(applicationContext)
                         val activeFilters = buildActiveFilters(saved)
-                        if (activeFilters.isNotEmpty()) {
-                            val (resultBmp, wordsCount) = redactBitmapSync(
-                                recognizer = recognizer,
-                                source = source,
-                                filters = activeFilters
-                            )
-                            redactedBitmap = resultBmp
+                        if (activeFilters.isEmpty()) {
+                            showToast("Set at least one filter before using screen redactor")
+                            return
+                        }
 
-                            val filename = "Redacted_Screen_${System.currentTimeMillis()}.png"
+                        recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                        val (resultBmp, wordsCount) = redactBitmapSync(
+                            recognizer = recognizer,
+                            source = source,
+                            filters = activeFilters
+                        )
+                        redactedBitmap = resultBmp
+
+                        val filename = "Redacted_Screen_${System.currentTimeMillis()}.png"
+                        try {
                             saveImageToPictures(applicationContext, filename) { out ->
                                 redactedBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
                             }
-
-                            val previous = LatestScreenCapture.latestResult.getAndSet(
-                                ScreenRedactionResult(
-                                    bitmap = redactedBitmap.copy(Bitmap.Config.ARGB_8888, false),
-                                    filteredWordsCount = wordsCount,
-                                    timestampMs = System.currentTimeMillis()
-                                )
-                            )
-                            previous?.bitmap?.let {
-                                if (!it.isRecycled) it.recycle()
-                            }
-
-                            val launchIntent = Intent(applicationContext, MainActivity::class.java).apply {
-                                addFlags(
-                                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                                        Intent.FLAG_ACTIVITY_CLEAR_TOP
-                                )
-                                putExtra(EXTRA_FROM_SCREENSHOT_REDACTOR, true)
-                            }
-                            applicationContext.startActivity(launchIntent)
+                        } catch (_: Throwable) {
+                            // Still display result even if gallery save fails
                         }
+
+                        val previewCopy = redactedBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                        val previous = LatestScreenCapture.latestResult.getAndSet(
+                            ScreenRedactionResult(
+                                bitmap = previewCopy,
+                                filteredWordsCount = wordsCount,
+                                timestampMs = System.currentTimeMillis()
+                            )
+                        )
+                        previous?.bitmap?.let {
+                            if (!it.isRecycled) it.recycle()
+                        }
+
+                        val launchIntent = Intent(applicationContext, MainActivity::class.java).apply {
+                            addFlags(
+                                Intent.FLAG_ACTIVITY_NEW_TASK or
+                                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+                            )
+                            putExtra(EXTRA_FROM_SCREENSHOT_REDACTOR, true)
+                        }
+                        try {
+                            startActivity(launchIntent)
+                        } catch (t: Throwable) {
+                            showToast("Could not open Redactor: ${t.localizedMessage ?: t.javaClass.simpleName}")
+                        }
+                    } catch (t: Throwable) {
+                        showToast("Redaction error: ${t.localizedMessage ?: t.javaClass.simpleName}")
                     } finally {
-                        recognizer.close()
+                        try {
+                            recognizer?.close()
+                        } catch (_: Throwable) {
+                        }
                         if (!source.isRecycled) {
                             source.recycle()
                         }
@@ -130,7 +179,7 @@ class ScreenRedactorAccessibilityService : AccessibilityService() {
                 }
 
                 override fun onFailure(errorCode: Int) {
-                    // Screenshot failed on current screen or API restriction
+                    showToast("Screenshot blocked or failed (code $errorCode)")
                 }
             }
         )
@@ -139,7 +188,10 @@ class ScreenRedactorAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             buttonCallback?.let {
-                accessibilityButtonController.unregisterAccessibilityButtonCallback(it)
+                try {
+                    accessibilityButtonController.unregisterAccessibilityButtonCallback(it)
+                } catch (_: Throwable) {
+                }
             }
         }
         buttonCallback = null
