@@ -1670,15 +1670,19 @@ private fun expandRect2x(rect: Rect, boundsWidth: Int, boundsHeight: Int): Rect 
     return Rect(left, top, right, bottom)
 }
 
-private fun findMatchedSpansForFilter(cleanWord: String, filter: FilterConfig): List<IntRange> {
+private fun isAlphabetChar(ch: Char?): Boolean {
+    return ch != null && ch.isLetter()
+}
+
+private fun findMatchedSpansForFilter(rawLower: String, filter: FilterConfig): List<IntRange> {
     val query = filter.letters
-    if (cleanWord.isEmpty() || query.isEmpty() || cleanWord.length < query.length) return emptyList()
+    if (rawLower.isEmpty() || query.isEmpty() || rawLower.length < query.length) return emptyList()
     val spans = mutableListOf<IntRange>()
 
     if (filter.contains) {
         var searchFrom = 0
-        while (searchFrom <= cleanWord.length - query.length) {
-            val idx = cleanWord.indexOf(query, searchFrom)
+        while (searchFrom <= rawLower.length - query.length) {
+            val idx = rawLower.indexOf(query, searchFrom)
             if (idx == -1) break
             spans.add(idx until (idx + query.length))
             searchFrom = idx + 1
@@ -1686,15 +1690,42 @@ private fun findMatchedSpansForFilter(cleanWord: String, filter: FilterConfig): 
         return spans
     }
 
-    if (filter.startsWith && cleanWord.startsWith(query)) {
-        spans.add(0 until query.length)
+    if (filter.startsWith) {
+        var searchFrom = 0
+        while (searchFrom <= rawLower.length - query.length) {
+            val idx = rawLower.indexOf(query, searchFrom)
+            if (idx == -1) break
+            val prevChar = rawLower.getOrNull(idx - 1)
+            val afterMatchChar = rawLower.getOrNull(idx + query.length)
+            if (!isAlphabetChar(prevChar) && !isAlphabetChar(afterMatchChar)) {
+                val span = idx until (idx + query.length)
+                if (spans.none { it == span }) {
+                    spans.add(span)
+                }
+            }
+            searchFrom = idx + 1
+        }
     }
 
-    if (filter.endsWith && cleanWord.endsWith(query)) {
-        val start = cleanWord.length - query.length
-        val endSpan = start until cleanWord.length
-        if (spans.none { it == endSpan }) {
-            spans.add(endSpan)
+    if (filter.endsWith) {
+        val lastChar = query.last()
+        var searchFrom = 0
+        while (searchFrom <= rawLower.length - query.length) {
+            val idx = rawLower.indexOf(query, searchFrom)
+            if (idx == -1) break
+            val prevChar = rawLower.getOrNull(idx - 1)
+            var runEnd = idx + query.length
+            while (runEnd < rawLower.length && rawLower[runEnd] == lastChar) {
+                runEnd++
+            }
+            val nextChar = rawLower.getOrNull(runEnd)
+            if (!isAlphabetChar(prevChar) && !isAlphabetChar(nextChar)) {
+                val span = idx until runEnd
+                if (spans.none { it == span }) {
+                    spans.add(span)
+                }
+            }
+            searchFrom = idx + 1
         }
     }
 
@@ -1704,8 +1735,7 @@ private fun findMatchedSpansForFilter(cleanWord: String, filter: FilterConfig): 
 private fun spanToRect(
     element: Text.Element,
     span: IntRange,
-    cleanLength: Int,
-    leadingTrim: Int,
+    rawLength: Int,
     bitmapWidth: Int,
     bitmapHeight: Int
 ): Rect? {
@@ -1714,8 +1744,7 @@ private fun spanToRect(
 
     if (symbols.size == rawText.length) {
         var merged: Rect? = null
-        for (cleanIdx in span) {
-            val rawIdx = leadingTrim + cleanIdx
+        for (rawIdx in span) {
             if (rawIdx in symbols.indices) {
                 symbols[rawIdx].boundingBox?.let { symBox ->
                     merged = if (merged == null) Rect(symBox) else {
@@ -1731,8 +1760,8 @@ private fun spanToRect(
     }
 
     val box = element.boundingBox ?: return null
-    if (cleanLength <= 0) return null
-    val charWidth = box.width().toFloat() / cleanLength.toFloat()
+    if (rawLength <= 0) return null
+    val charWidth = box.width().toFloat() / rawLength.toFloat()
     val left = (box.left + span.first * charWidth).toInt()
     val right = (box.left + (span.last + 1) * charWidth).toInt()
     return expandRect2x(Rect(left, box.top, right, box.bottom), bitmapWidth, bitmapHeight)
@@ -1756,18 +1785,14 @@ fun redactBitmapSync(
     for (block in visionText.textBlocks) {
         for (line in block.lines) {
             for (element in line.elements) {
-                val rawText = element.text
-                val leadingTrim = rawText.indexOfFirst { it.isLetterOrDigit() }.coerceAtLeast(0)
-                val cleanWord = rawText
-                    .replace(Regex("^[^\\p{L}\\p{N}]+|[^\\p{L}\\p{N}]+$"), "")
-                    .lowercase()
-                if (cleanWord.isEmpty()) continue
+                val rawLower = element.text.lowercase()
+                if (rawLower.isEmpty()) continue
 
                 var wordMatched = false
                 val rectsToDraw = mutableListOf<ColoredRect>()
 
                 for (filter in filters) {
-                    val spans = findMatchedSpansForFilter(cleanWord, filter)
+                    val spans = findMatchedSpansForFilter(rawLower, filter)
                     if (spans.isNotEmpty()) {
                         wordMatched = true
                         val colorInt = colorNameToAndroidColor(filter.colorName)
@@ -1776,8 +1801,7 @@ fun redactBitmapSync(
                                 spanToRect(
                                     element = element,
                                     span = span,
-                                    cleanLength = cleanWord.length,
-                                    leadingTrim = leadingTrim,
+                                    rawLength = rawLower.length,
                                     bitmapWidth = resultBitmap.width,
                                     bitmapHeight = resultBitmap.height
                                 )?.let { rectsToDraw.add(ColoredRect(it, colorInt)) }
