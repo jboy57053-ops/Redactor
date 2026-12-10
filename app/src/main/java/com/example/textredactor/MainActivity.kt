@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -18,6 +19,7 @@ import android.os.Environment
 import android.os.ParcelFileDescriptor
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -80,6 +82,8 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
+const val EXTRA_FROM_SCREENSHOT_REDACTOR = "extra_from_screenshot_redactor"
+
 private const val PREFS_NAME = "text_redactor_prefs"
 
 private const val KEY_LETTERS_1 = "letters_1"
@@ -100,8 +104,8 @@ private const val KEY_MAX_DIMENSION = "max_dimension"
 private const val KEY_PDF_IMAGE_RESOLUTION = "pdf_image_resolution"
 private const val KEY_AUTO_DELETE_ORIGINAL = "auto_delete_original"
 
-private const val MODE_SAL = "Sal Mode"
-private const val MODE_LETRA = "Letra Mode"
+const val MODE_SAL = "Sal Mode"
+const val MODE_LETRA = "Letra Mode"
 private const val MAX_SELECTED_PHOTOS = 85
 private const val PREVIEW_MAX_DIMENSION = 1000
 
@@ -109,7 +113,7 @@ private val DIMENSION_PRESETS = listOf(1000, 1400, 1600, 2000)
 private val PDF_RESOLUTION_PRESETS = listOf(450, 960, 2100, 2400, 3000, 3500)
 private val COLOR_OPTIONS = listOf("White", "Black", "Red", "Green", "Blue")
 
-private fun colorNameToAndroidColor(colorName: String): Int {
+fun colorNameToAndroidColor(colorName: String): Int {
     return when (colorName) {
         "White" -> Color.WHITE
         "Black" -> Color.BLACK
@@ -125,7 +129,7 @@ private data class ColoredRect(
     val colorInt: Int
 )
 
-private data class FilterConfig(
+data class FilterConfig(
     val letters: String,
     val endsWith: Boolean,
     val startsWith: Boolean,
@@ -134,13 +138,24 @@ private data class FilterConfig(
     val colorName: String
 )
 
-private data class SavedSettings(
+data class SavedSettings(
     val f1: FilterConfig,
     val f2: FilterConfig,
     val maxDimension: Int,
     val pdfImageResolution: Int,
     val autoDeleteOriginal: Boolean
 )
+
+fun buildActiveFilters(saved: SavedSettings): List<FilterConfig> {
+    return buildList {
+        if (saved.f1.letters.isNotBlank() && (saved.f1.endsWith || saved.f1.startsWith || saved.f1.contains)) {
+            add(saved.f1.copy(letters = saved.f1.letters.trim().lowercase()))
+        }
+        if (saved.f2.letters.isNotBlank() && (saved.f2.endsWith || saved.f2.startsWith || saved.f2.contains)) {
+            add(saved.f2.copy(letters = saved.f2.letters.trim().lowercase()))
+        }
+    }
+}
 
 private enum class SelectionSource {
     NONE,
@@ -149,22 +164,35 @@ private enum class SelectionSource {
 }
 
 class MainActivity : ComponentActivity() {
+    private var screenshotTick by mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (intent?.getBooleanExtra(EXTRA_FROM_SCREENSHOT_REDACTOR, false) == true) {
+            screenshotTick++
+        }
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = androidx.compose.ui.graphics.Color(0xFF0F1115)
                 ) {
-                    BatchPhotoRedactorScreen()
+                    BatchPhotoRedactorScreen(screenshotTick = screenshotTick)
                 }
             }
         }
     }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_FROM_SCREENSHOT_REDACTOR, false)) {
+            screenshotTick++
+        }
+    }
 }
 
-private fun loadSavedPrefs(context: Context): SavedSettings {
+fun loadSavedPrefs(context: Context): SavedSettings {
     val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     val f1 = FilterConfig(
         letters = prefs.getString(KEY_LETTERS_1, "M") ?: "M",
@@ -575,7 +603,7 @@ private fun tryDeleteDirectly(context: Context, uri: Uri): Boolean {
 }
 
 @Composable
-fun BatchPhotoRedactorScreen() {
+fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -619,6 +647,27 @@ fun BatchPhotoRedactorScreen() {
     var totalPhotosCount by remember { mutableStateOf(0) }
     var showProgressUi by remember { mutableStateOf(false) }
     var summaryResultText by remember { mutableStateOf("") }
+
+    LaunchedEffect(screenshotTick) {
+        val captured = LatestScreenCapture.latestResult.getAndSet(null)
+        if (captured != null) {
+            selectionSource = SelectionSource.NONE
+            selectedUris = emptyList()
+            selectedDocUri = null
+            docPageCount = 0
+            currentIndex = 0
+            showProgressUi = true
+            progressFraction = 1f
+            progressPercent = 100
+            photosProcessedCount = 1
+            totalPhotosCount = 1
+            previewBitmap = createPreviewCopy(captured.bitmap, PREVIEW_MAX_DIMENSION)
+            summaryResultText = "${captured.filteredWordsCount} Words have been filtered (Screen Capture)"
+            if (!captured.bitmap.isRecycled) {
+                captured.bitmap.recycle()
+            }
+        }
+    }
 
     val animatedProgressFraction by animateFloatAsState(
         targetValue = progressFraction,
@@ -1218,6 +1267,18 @@ fun BatchPhotoRedactorScreen() {
 
                 OutlinedButton(
                     onClick = {
+                        context.startActivity(
+                            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Accessibility Button Setup")
+                }
+
+                OutlinedButton(
+                    onClick = {
                         val currentIdx = PDF_RESOLUTION_PRESETS.indexOf(pdfImageResolution)
                         val nextRes = PDF_RESOLUTION_PRESETS[(currentIdx + 1) % PDF_RESOLUTION_PRESETS.size]
                         pdfImageResolution = nextRes
@@ -1594,7 +1655,7 @@ private fun spanToRect(
     return expandRect2x(Rect(left, box.top, right, box.bottom), bitmapWidth, bitmapHeight)
 }
 
-private fun redactBitmapSync(
+fun redactBitmapSync(
     recognizer: TextRecognizer,
     source: Bitmap,
     filters: List<FilterConfig>
@@ -1688,7 +1749,7 @@ private fun loadSafeScaledBitmap(context: Context, uri: Uri, maxDimension: Int):
     return raw.copy(Bitmap.Config.ARGB_8888, true)
 }
 
-private fun saveImageToPictures(context: Context, filename: String, writeAction: (OutputStream) -> Unit) {
+fun saveImageToPictures(context: Context, filename: String, writeAction: (OutputStream) -> Unit) {
     val values = ContentValues().apply {
         put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
         put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
