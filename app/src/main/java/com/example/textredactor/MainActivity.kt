@@ -56,7 +56,6 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.quadraticTo
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -359,8 +358,8 @@ private fun EyeIconButton(
 
             val eyePath = Path().apply {
                 moveTo(w * 0.12f, h * 0.5f)
-                quadraticTo(w * 0.5f, h * 0.18f, w * 0.88f, h * 0.5f)
-                quadraticTo(w * 0.5f, h * 0.82f, w * 0.12f, h * 0.5f)
+                cubicTo(w * 0.30f, h * 0.20f, w * 0.70f, h * 0.20f, w * 0.88f, h * 0.5f)
+                cubicTo(w * 0.70f, h * 0.80f, w * 0.30f, h * 0.80f, w * 0.12f, h * 0.5f)
                 close()
             }
 
