@@ -8,7 +8,6 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.ImageDecoder
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.pdf.PdfRenderer
@@ -60,6 +59,8 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -337,6 +338,60 @@ private fun GearIconButton(
 }
 
 @Composable
+private fun EyeIconButton(
+    isClosed: Boolean,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(44.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        ComposeCanvas(modifier = Modifier.size(24.dp)) {
+            val w = size.width
+            val h = size.height
+            val color = androidx.compose.ui.graphics.Color.White
+            val strokeW = size.minDimension * 0.09f
+
+            val eyePath = Path().apply {
+                moveTo(w * 0.12f, h * 0.5f)
+                quadraticTo(w * 0.5f, h * 0.18f, w * 0.88f, h * 0.5f)
+                quadraticTo(w * 0.5f, h * 0.82f, w * 0.12f, h * 0.5f)
+                close()
+            }
+
+            drawPath(
+                path = eyePath,
+                color = color,
+                style = Stroke(
+                    width = strokeW,
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round
+                )
+            )
+
+            if (!isClosed) {
+                drawCircle(
+                    color = color,
+                    radius = size.minDimension * 0.13f,
+                    center = Offset(w * 0.5f, h * 0.5f)
+                )
+            } else {
+                drawLine(
+                    color = color,
+                    start = Offset(w * 0.18f, h * 0.82f),
+                    end = Offset(w * 0.82f, h * 0.18f),
+                    strokeWidth = strokeW * 1.15f,
+                    cap = StrokeCap.Round
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun WavyProgressIndicator(
     progress: Float,
     isActiveWave: Boolean,
@@ -458,6 +513,7 @@ private fun ColorPickerDialog(
 private fun FilterEditorSection(
     label: String,
     letters: String,
+    hideLetters: Boolean,
     onLettersChange: (String) -> Unit,
     endsWith: Boolean,
     startsWith: Boolean,
@@ -470,12 +526,18 @@ private fun FilterEditorSection(
     onOpenColorDialog: () -> Unit
 ) {
     val modes = listOf(MODE_SAL, MODE_LETRA)
+    val visualTransformation = if (hideLetters) {
+        PasswordVisualTransformation('•')
+    } else {
+        VisualTransformation.None
+    }
 
     OutlinedTextField(
         value = letters,
         onValueChange = onLettersChange,
         label = { Text(label) },
         singleLine = true,
+        visualTransformation = visualTransformation,
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp)
     )
@@ -619,6 +681,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
     var isDrawerOpen by remember { mutableStateOf(false) }
     var drawerWidthPx by remember { mutableIntStateOf(0) }
     var showAdvanceSettings by remember { mutableStateOf(false) }
+    var hideTargetLetters by remember { mutableStateOf(false) }
     var countdownSeconds by remember { mutableStateOf<Int?>(null) }
     var activeColorDialogTarget by remember { mutableStateOf<Int?>(null) }
     var maxDimension by remember { mutableStateOf(initial.maxDimension) }
@@ -1315,9 +1378,27 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                                 .padding(12.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Target Filters",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = androidx.compose.ui.graphics.Color.White
+                                )
+                                EyeIconButton(
+                                    isClosed = hideTargetLetters,
+                                    onClick = { hideTargetLetters = !hideTargetLetters }
+                                )
+                            }
+
                             FilterEditorSection(
                                 label = "Target 1",
                                 letters = letters1,
+                                hideLetters = hideTargetLetters,
                                 onLettersChange = {
                                     letters1 = it
                                     persistCurrent(l1 = it)
@@ -1361,6 +1442,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                             FilterEditorSection(
                                 label = "Target 2",
                                 letters = letters2,
+                                hideLetters = hideTargetLetters,
                                 onLettersChange = {
                                     letters2 = it
                                     persistCurrent(l2 = it)
