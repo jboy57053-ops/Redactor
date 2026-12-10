@@ -1385,7 +1385,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "Target Filters",
+                                    text = "Show words",
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = androidx.compose.ui.graphics.Color.White
