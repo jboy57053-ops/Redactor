@@ -8,6 +8,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.pdf.PdfRenderer
@@ -55,6 +56,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.quadraticTo
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -1817,7 +1819,7 @@ private fun loadSafeScaledBitmap(context: Context, uri: Uri, maxDimension: Int):
             val width = info.size.width
             val height = info.size.height
             if (width > maxDimension || height > maxDimension) {
-                val scale = maxDimension.toFloat() / maxOf(width, height)
+                val scale = maxDimension.toFloat() / maxOf(width.toFloat(), height.toFloat())
                 decoder.setTargetSize(
                     (width * scale).toInt().coerceAtLeast(1),
                     (height * scale).toInt().coerceAtLeast(1)
