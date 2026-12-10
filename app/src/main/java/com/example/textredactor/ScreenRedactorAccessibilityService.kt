@@ -1,5 +1,6 @@
 package com.example.textredactor
 
+import android.accessibilityservice.AccessibilityButtonController
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.graphics.Bitmap
@@ -25,6 +26,20 @@ object LatestScreenCapture {
 class ScreenRedactorAccessibilityService : AccessibilityService() {
 
     private val captureExecutor = Executors.newSingleThreadExecutor()
+    private var buttonCallback: AccessibilityButtonController.AccessibilityButtonCallback? = null
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val callback = object : AccessibilityButtonController.AccessibilityButtonCallback() {
+                override fun onClicked(controller: AccessibilityButtonController) {
+                    triggerScreenRedaction(Display.DEFAULT_DISPLAY)
+                }
+            }
+            buttonCallback = callback
+            accessibilityButtonController.registerAccessibilityButtonCallback(callback)
+        }
+    }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         // Not needed for button-triggered screen capture
@@ -32,17 +47,6 @@ class ScreenRedactorAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {
         // No-op
-    }
-
-    override fun onAccessibilityButtonClicked() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            triggerScreenRedaction(Display.DEFAULT_DISPLAY)
-        }
-    }
-
-    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
-    override fun onAccessibilityButtonClicked(displayId: Int) {
-        triggerScreenRedaction(displayId)
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
@@ -133,6 +137,12 @@ class ScreenRedactorAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            buttonCallback?.let {
+                accessibilityButtonController.unregisterAccessibilityButtonCallback(it)
+            }
+        }
+        buttonCallback = null
         captureExecutor.shutdown()
         super.onDestroy()
     }
