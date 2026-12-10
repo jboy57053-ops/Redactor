@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.graphics.Bitmap
 import android.os.Build
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import androidx.annotation.RequiresApi
 import com.google.mlkit.vision.text.TextRecognition
@@ -33,10 +34,19 @@ class ScreenRedactorAccessibilityService : AccessibilityService() {
         // No-op
     }
 
-    @RequiresApi(Build.VERSION_CODES.R)
-    override fun onAccessibilityButtonClicked(displayId: Int) {
-        super.onAccessibilityButtonClicked(displayId)
+    override fun onAccessibilityButtonClicked() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            triggerScreenRedaction(Display.DEFAULT_DISPLAY)
+        }
+    }
 
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    override fun onAccessibilityButtonClicked(displayId: Int) {
+        triggerScreenRedaction(displayId)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun triggerScreenRedaction(displayId: Int) {
         takeScreenshot(
             displayId,
             captureExecutor,
