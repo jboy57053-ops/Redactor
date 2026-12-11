@@ -34,10 +34,13 @@ import androidx.compose.animation.core.animateIntOffsetAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas as ComposeCanvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -56,6 +59,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -81,7 +85,9 @@ import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.util.zip.ZipInputStream
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 const val EXTRA_FROM_SCREENSHOT_REDACTOR = "extra_from_screenshot_redactor"
@@ -105,6 +111,7 @@ private const val KEY_COLOR_2 = "color_2"
 private const val KEY_MAX_DIMENSION = "max_dimension"
 private const val KEY_PDF_IMAGE_RESOLUTION = "pdf_image_resolution"
 private const val KEY_AUTO_DELETE_ORIGINAL = "auto_delete_original"
+private const val KEY_BOUNDING_BOX_SCALE = "bounding_box_scale"
 
 const val MODE_SAL = "Sal Mode"
 const val MODE_LETRA = "Letra Mode"
@@ -114,6 +121,16 @@ private const val PREVIEW_MAX_DIMENSION = 1000
 private val DIMENSION_PRESETS = listOf(1000, 1400, 1600, 2000)
 private val PDF_RESOLUTION_PRESETS = listOf(450, 960, 2100, 2400, 3000, 3500)
 private val COLOR_OPTIONS = listOf("White", "Black", "Red", "Green", "Blue")
+private val BOUNDING_BOX_SCALE_STEPS = listOf(1f, 1.2f, 1.35f, 1.5f, 1.75f, 1.85f, 1.9f, 2f, 2.25f, 2.5f)
+
+private fun formatScaleLabel(value: Float): String {
+    val roundedInt = value.roundToInt()
+    return if (abs(value - roundedInt.toFloat()) < 0.0001f) {
+        roundedInt.toString()
+    } else {
+        value.toString().trimEnd('0').trimEnd('.')
+    }
+}
 
 fun colorNameToAndroidColor(colorName: String): Int {
     return when (colorName) {
@@ -151,7 +168,8 @@ data class SavedSettings(
     val f2: FilterConfig,
     val maxDimension: Int,
     val pdfImageResolution: Int,
-    val autoDeleteOriginal: Boolean
+    val autoDeleteOriginal: Boolean,
+    val boundingBoxScale: Float = 2f
 )
 
 fun buildActiveFilters(saved: SavedSettings): List<FilterConfig> {
@@ -226,12 +244,16 @@ fun loadSavedPrefs(context: Context): SavedSettings {
 
     val autoDelete = prefs.getBoolean(KEY_AUTO_DELETE_ORIGINAL, false)
 
+    val rawScale = prefs.getFloat(KEY_BOUNDING_BOX_SCALE, 2f)
+    val validScale = BOUNDING_BOX_SCALE_STEPS.minByOrNull { abs(it - rawScale) } ?: 2f
+
     return SavedSettings(
         f1 = f1,
         f2 = f2,
         maxDimension = validDim,
         pdfImageResolution = validPdfRes,
-        autoDeleteOriginal = autoDelete
+        autoDeleteOriginal = autoDelete,
+        boundingBoxScale = validScale
     )
 }
 
@@ -241,7 +263,8 @@ private fun savePrefs(
     f2: FilterConfig,
     maxDimension: Int,
     pdfImageResolution: Int,
-    autoDeleteOriginal: Boolean
+    autoDeleteOriginal: Boolean,
+    boundingBoxScale: Float
 ) {
     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         .edit()
@@ -260,7 +283,122 @@ private fun savePrefs(
         .putInt(KEY_MAX_DIMENSION, maxDimension)
         .putInt(KEY_PDF_IMAGE_RESOLUTION, pdfImageResolution)
         .putBoolean(KEY_AUTO_DELETE_ORIGINAL, autoDeleteOriginal)
+        .putFloat(KEY_BOUNDING_BOX_SCALE, boundingBoxScale)
         .apply()
+}
+
+@Composable
+private fun BoundingBoxSizeSliderControl(
+    selectedValue: Float,
+    steps: List<Float>,
+    onValueChange: (Float) -> Unit
+) {
+    val safeIndex = steps.indexOfFirst { abs(it - selectedValue) < 0.0001f }.coerceAtLeast(0)
+    var trackWidthPx by remember { mutableFloatStateOf(0f) }
+
+    fun indexFromX(xPx: Float): Int {
+        if (trackWidthPx <= 0f || steps.size <= 1) return safeIndex
+        val fraction = (xPx / trackWidthPx).coerceIn(0f, 1f)
+        return (fraction * (steps.lastIndex)).roundToInt().coerceIn(0, steps.lastIndex)
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(
+            text = "Change Bounding-Box Size",
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = androidx.compose.ui.graphics.Color.White
+        )
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .onSizeChanged { trackWidthPx = it.width.toFloat() }
+                .pointerInput(steps, trackWidthPx) {
+                    detectTapGestures { offset ->
+                        val nextIdx = indexFromX(offset.x)
+                        if (nextIdx != safeIndex) {
+                            onValueChange(steps[nextIdx])
+                        }
+                    }
+                }
+                .pointerInput(steps, trackWidthPx) {
+                    detectHorizontalDragGestures { change, _ ->
+                        change.consume()
+                        val nextIdx = indexFromX(change.position.x)
+                        if (nextIdx != safeIndex) {
+                            onValueChange(steps[nextIdx])
+                        }
+                    }
+                }
+        ) {
+            ComposeCanvas(modifier = Modifier.fillMaxSize()) {
+                val w = size.width
+                val h = size.height
+                val midY = h / 2f
+                val thumbW = 16.dp.toPx()
+                val horizontalPad = thumbW / 2f
+                val usableW = (w - thumbW).coerceAtLeast(1f)
+                val count = steps.size
+                val stepFraction = if (count > 1) safeIndex.toFloat() / (count - 1).toFloat() else 0f
+                val thumbCenterX = horizontalPad + (usableW * stepFraction)
+
+                val lineColor = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.85f)
+                val tickColor = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.6f)
+
+                drawLine(
+                    color = lineColor,
+                    start = Offset(0f, midY),
+                    end = Offset(w, midY),
+                    strokeWidth = 2.5.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+
+                for (i in 0 until count) {
+                    val f = if (count > 1) i.toFloat() / (count - 1).toFloat() else 0f
+                    val tx = horizontalPad + (usableW * f)
+                    val tickHalfH = if (i == 0 || i == count - 1) 11.dp.toPx() else 7.dp.toPx()
+                    drawLine(
+                        color = tickColor,
+                        start = Offset(tx, midY - tickHalfH),
+                        end = Offset(tx, midY + tickHalfH),
+                        strokeWidth = 2.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                }
+
+                val thumbH = 34.dp.toPx()
+                drawRoundRect(
+                    color = androidx.compose.ui.graphics.Color(0xFFFF7A66),
+                    topLeft = Offset(thumbCenterX - thumbW / 2f, midY - thumbH / 2f),
+                    size = Size(thumbW, thumbH),
+                    cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
+                )
+            }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = androidx.compose.ui.graphics.Color(0xFF12151C),
+            border = BorderStroke(1.dp, androidx.compose.ui.graphics.Color(0xFF3A4152))
+        ) {
+            Box(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = formatScaleLabel(steps[safeIndex]),
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = androidx.compose.ui.graphics.Color.White
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -694,6 +832,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
     var maxDimension by remember { mutableStateOf(initial.maxDimension) }
     var pdfImageResolution by remember { mutableStateOf(initial.pdfImageResolution) }
     var autoDeleteOriginal by remember { mutableStateOf(initial.autoDeleteOriginal) }
+    var boundingBoxScale by remember { mutableFloatStateOf(initial.boundingBoxScale) }
     var pendingDeleteUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
 
     var letters1 by remember { mutableStateOf(initial.f1.letters) }
@@ -792,7 +931,8 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         col2: String = color2,
         dim: Int = maxDimension,
         pdfRes: Int = pdfImageResolution,
-        autoDel: Boolean = autoDeleteOriginal
+        autoDel: Boolean = autoDeleteOriginal,
+        boxScale: Float = boundingBoxScale
     ) {
         savePrefs(
             context = context,
@@ -800,7 +940,8 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
             f2 = FilterConfig(l2, e2, s2, c2, m2, col2),
             maxDimension = dim,
             pdfImageResolution = pdfRes,
-            autoDeleteOriginal = autoDel
+            autoDeleteOriginal = autoDel,
+            boundingBoxScale = boxScale
         )
     }
 
@@ -1106,6 +1247,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                     val targetMaxDim = maxDimension
                     val targetPdfRes = pdfImageResolution
                     val shouldDeleteOriginals = autoDeleteOriginal && sourceSnapshot == SelectionSource.IMAGES
+                    val activeBoxScale = boundingBoxScale
 
                     isProcessing = true
                     showProgressUi = true
@@ -1138,7 +1280,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
 
                                     if (bmp != null) {
                                         val (redactedResult, wordsInItem) =
-                                            redactBitmapSync(recognizer, bmp, activeFilters)
+                                            redactBitmapSync(recognizer, bmp, activeFilters, activeBoxScale)
                                         processed = redactedResult
                                         totalFilteredWords += wordsInItem
 
@@ -1487,6 +1629,17 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                                 },
                                 onOpenColorDialog = { activeColorDialogTarget = 2 }
                             )
+
+                            HorizontalDivider(color = androidx.compose.ui.graphics.Color(0xFF2D3340))
+
+                            BoundingBoxSizeSliderControl(
+                                selectedValue = boundingBoxScale,
+                                steps = BOUNDING_BOX_SCALE_STEPS,
+                                onValueChange = { chosenScale ->
+                                    boundingBoxScale = chosenScale
+                                    persistCurrent(boxScale = chosenScale)
+                                }
+                            )
                         }
                     }
                 }
@@ -1663,11 +1816,11 @@ private fun renderSlideToBitmap(lines: List<String>, slideNumber: Int, targetDim
     return bmp
 }
 
-private fun expandRect2x(rect: Rect, boundsWidth: Int, boundsHeight: Int): Rect {
+private fun expandRectScaled(rect: Rect, boundsWidth: Int, boundsHeight: Int, scaleFactor: Float): Rect {
     val cx = rect.exactCenterX()
     val cy = rect.exactCenterY()
-    val halfW = rect.width().toFloat()
-    val halfH = rect.height().toFloat()
+    val halfW = (rect.width() * scaleFactor) * 0.5f
+    val halfH = (rect.height() * scaleFactor) * 0.5f
 
     val left = (cx - halfW).toInt().coerceIn(0, boundsWidth)
     val top = (cy - halfH).toInt().coerceIn(0, boundsHeight)
@@ -1676,20 +1829,11 @@ private fun expandRect2x(rect: Rect, boundsWidth: Int, boundsHeight: Int): Rect 
     return Rect(left, top, right, bottom)
 }
 
-/**
- * Strictly checks only English alphabet letters (a-z and A-Z).
- * Symbols like '/', '^', '>', '_', '(', '[', digits, and spaces return false.
- */
 private fun isEnglishAlphabet(ch: Char?): Boolean {
     if (ch == null) return false
     return (ch in 'a'..'z') || (ch in 'A'..'Z')
 }
 
-/**
- * Builds an ordered list of every character in a detected line along with its bounding box.
- * Separating letters from symbols at the line level prevents ML Kit symbol-merging
- * (e.g., "////msooms////" or "^msooms^") from hiding or shifting letter boxes.
- */
 private fun buildLineCharEntries(line: Text.Line): List<CharEntry> {
     val entries = mutableListOf<CharEntry>()
     val elements = line.elements
@@ -1732,10 +1876,6 @@ private fun estimateCharBox(elemBox: Rect?, index: Int, totalLength: Int): Rect?
     return Rect(left, elemBox.top, right, elemBox.bottom)
 }
 
-/**
- * Expands a matched letter span to the full contiguous English alphabet word (a-z / A-Z)
- * around it for Sal Mode, stopping cleanly at any symbol or whitespace.
- */
 private fun expandSpanToAlphabetWord(entries: List<CharEntry>, span: IntRange): IntRange {
     var start = span.first
     while (start > 0 && isEnglishAlphabet(entries[start - 1].ch)) {
@@ -1777,7 +1917,6 @@ private fun findMatchedSpansInEntries(entries: List<CharEntry>, filter: FilterCo
             val idx = lineLower.indexOf(query, searchFrom)
             if (idx == -1) break
             val prevChar = entries.getOrNull(idx - 1)?.ch
-            // If there is NO English alphabet letter (a-z / A-Z) right before the match, redact it
             if (!isEnglishAlphabet(prevChar)) {
                 val span = idx until (idx + query.length)
                 if (spans.none { it == span }) {
@@ -1799,7 +1938,6 @@ private fun findMatchedSpansInEntries(entries: List<CharEntry>, filter: FilterCo
                 runEnd++
             }
             val nextChar = entries.getOrNull(runEnd)?.ch
-            // Redact if no new English alphabet letter (a-z / A-Z) follows the ending/repeated letter
             if (!isEnglishAlphabet(nextChar)) {
                 val span = idx until runEnd
                 if (spans.none { it == span }) {
@@ -1817,7 +1955,8 @@ private fun entrySpanToRect(
     entries: List<CharEntry>,
     span: IntRange,
     bitmapWidth: Int,
-    bitmapHeight: Int
+    bitmapHeight: Int,
+    scaleFactor: Float
 ): Rect? {
     var merged: Rect? = null
     for (idx in span) {
@@ -1830,13 +1969,14 @@ private fun entrySpanToRect(
             }
         }
     }
-    return merged?.let { expandRect2x(it, bitmapWidth, bitmapHeight) }
+    return merged?.let { expandRectScaled(it, bitmapWidth, bitmapHeight, scaleFactor) }
 }
 
 fun redactBitmapSync(
     recognizer: TextRecognizer,
     source: Bitmap,
-    filters: List<FilterConfig>
+    filters: List<FilterConfig>,
+    boundingBoxScale: Float = 2f
 ): Pair<Bitmap, Int> {
     val resultBitmap = source.copy(Bitmap.Config.ARGB_8888, true)
     val canvas = Canvas(resultBitmap)
@@ -1872,7 +2012,8 @@ fun redactBitmapSync(
                         entries = entries,
                         span = span,
                         bitmapWidth = resultBitmap.width,
-                        bitmapHeight = resultBitmap.height
+                        bitmapHeight = resultBitmap.height,
+                        scaleFactor = boundingBoxScale
                     )?.let { rect ->
                         rectsToDraw.add(ColoredRect(rect = rect, colorInt = colorInt))
                         lineMatchCount++
