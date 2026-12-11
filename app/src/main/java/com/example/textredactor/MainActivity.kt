@@ -9,8 +9,10 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageDecoder
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Build
@@ -76,7 +78,6 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.xmlpull.v1.XmlPullParser
@@ -111,6 +112,7 @@ private const val KEY_COLOR_2 = "color_2"
 private const val KEY_MAX_DIMENSION = "max_dimension"
 private const val KEY_PDF_IMAGE_RESOLUTION = "pdf_image_resolution"
 private const val KEY_AUTO_DELETE_ORIGINAL = "auto_delete_original"
+private const val KEY_SCAN_FIVE_ANGLES = "scan_five_angles"
 private const val KEY_BOUNDING_BOX_SCALE = "bounding_box_scale"
 
 const val MODE_SAL = "Sal Mode"
@@ -122,6 +124,7 @@ private val DIMENSION_PRESETS = listOf(1000, 1400, 1600, 2000)
 private val PDF_RESOLUTION_PRESETS = listOf(450, 960, 2100, 2400, 3000, 3500)
 private val COLOR_OPTIONS = listOf("White", "Black", "Red", "Green", "Blue")
 private val BOUNDING_BOX_SCALE_STEPS = listOf(1f, 1.2f, 1.35f, 1.5f, 1.75f, 1.85f, 1.9f, 2f, 2.25f, 2.5f)
+private val FIVE_SCAN_ANGLES = listOf(0f, 45f, 90f, -45f, -90f)
 
 private fun formatScaleLabel(value: Float): String {
     val roundedInt = value.roundToInt()
@@ -169,6 +172,7 @@ data class SavedSettings(
     val maxDimension: Int,
     val pdfImageResolution: Int,
     val autoDeleteOriginal: Boolean,
+    val scanFiveAngles: Boolean = false,
     val boundingBoxScale: Float = 2f
 )
 
@@ -243,6 +247,7 @@ fun loadSavedPrefs(context: Context): SavedSettings {
     val validPdfRes = if (savedPdfRes in PDF_RESOLUTION_PRESETS) savedPdfRes else 2100
 
     val autoDelete = prefs.getBoolean(KEY_AUTO_DELETE_ORIGINAL, false)
+    val scanFiveAngles = prefs.getBoolean(KEY_SCAN_FIVE_ANGLES, false)
 
     val rawScale = prefs.getFloat(KEY_BOUNDING_BOX_SCALE, 2f)
     val validScale = BOUNDING_BOX_SCALE_STEPS.minByOrNull { abs(it - rawScale) } ?: 2f
@@ -253,6 +258,7 @@ fun loadSavedPrefs(context: Context): SavedSettings {
         maxDimension = validDim,
         pdfImageResolution = validPdfRes,
         autoDeleteOriginal = autoDelete,
+        scanFiveAngles = scanFiveAngles,
         boundingBoxScale = validScale
     )
 }
@@ -264,6 +270,7 @@ private fun savePrefs(
     maxDimension: Int,
     pdfImageResolution: Int,
     autoDeleteOriginal: Boolean,
+    scanFiveAngles: Boolean,
     boundingBoxScale: Float
 ) {
     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -283,6 +290,7 @@ private fun savePrefs(
         .putInt(KEY_MAX_DIMENSION, maxDimension)
         .putInt(KEY_PDF_IMAGE_RESOLUTION, pdfImageResolution)
         .putBoolean(KEY_AUTO_DELETE_ORIGINAL, autoDeleteOriginal)
+        .putBoolean(KEY_SCAN_FIVE_ANGLES, scanFiveAngles)
         .putFloat(KEY_BOUNDING_BOX_SCALE, boundingBoxScale)
         .apply()
 }
@@ -826,12 +834,12 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
     var isDrawerOpen by remember { mutableStateOf(false) }
     var drawerWidthPx by remember { mutableIntStateOf(0) }
     var showAdvanceSettings by remember { mutableStateOf(false) }
-    var hideTargetLetters by remember { mutableStateOf(false) }
-    var countdownSeconds by remember { mutableStateOf<Int?>(null) }
+    var hideTargetLetters by remember { mutableStateOf(true) }
     var activeColorDialogTarget by remember { mutableStateOf<Int?>(null) }
     var maxDimension by remember { mutableStateOf(initial.maxDimension) }
     var pdfImageResolution by remember { mutableStateOf(initial.pdfImageResolution) }
     var autoDeleteOriginal by remember { mutableStateOf(initial.autoDeleteOriginal) }
+    var scanFiveAngles by remember { mutableStateOf(initial.scanFiveAngles) }
     var boundingBoxScale by remember { mutableFloatStateOf(initial.boundingBoxScale) }
     var pendingDeleteUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
 
@@ -856,6 +864,18 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
     var totalPhotosCount by remember { mutableStateOf(0) }
     var showProgressUi by remember { mutableStateOf(false) }
     var summaryResultText by remember { mutableStateOf("") }
+
+    LaunchedEffect(isDrawerOpen) {
+        if (!isDrawerOpen) {
+            hideTargetLetters = true
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            hideTargetLetters = true
+        }
+    }
 
     LaunchedEffect(screenshotTick) {
         val captured = LatestScreenCapture.latestResult.getAndSet(null)
@@ -932,6 +952,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         dim: Int = maxDimension,
         pdfRes: Int = pdfImageResolution,
         autoDel: Boolean = autoDeleteOriginal,
+        fiveAngles: Boolean = scanFiveAngles,
         boxScale: Float = boundingBoxScale
     ) {
         savePrefs(
@@ -941,34 +962,20 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
             maxDimension = dim,
             pdfImageResolution = pdfRes,
             autoDeleteOriginal = autoDel,
+            scanFiveAngles = fiveAngles,
             boundingBoxScale = boxScale
         )
     }
 
-    LaunchedEffect(countdownSeconds) {
-        val currentCount = countdownSeconds ?: return@LaunchedEffect
-        if (currentCount > 0) {
-            delay(1000L)
-            if (countdownSeconds == currentCount) {
-                countdownSeconds = currentCount - 1
-            }
-        } else {
-            countdownSeconds = null
-            showAdvanceSettings = true
-        }
-    }
-
     fun handleGearPressed() {
-        if (showAdvanceSettings) {
-            showAdvanceSettings = false
-            countdownSeconds = null
-        } else if (countdownSeconds == null) {
-            countdownSeconds = 2
+        showAdvanceSettings = !showAdvanceSettings
+        if (!showAdvanceSettings) {
+            hideTargetLetters = true
         }
     }
 
     fun closeDrawerImmediately() {
-        countdownSeconds = null
+        hideTargetLetters = true
         showAdvanceSettings = false
         isDrawerOpen = false
     }
@@ -1247,6 +1254,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                     val targetMaxDim = maxDimension
                     val targetPdfRes = pdfImageResolution
                     val shouldDeleteOriginals = autoDeleteOriginal && sourceSnapshot == SelectionSource.IMAGES
+                    val shouldScanFiveAngles = scanFiveAngles
                     val activeBoxScale = boundingBoxScale
 
                     isProcessing = true
@@ -1280,7 +1288,13 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
 
                                     if (bmp != null) {
                                         val (redactedResult, wordsInItem) =
-                                            redactBitmapSync(recognizer, bmp, activeFilters, activeBoxScale)
+                                            redactBitmapSync(
+                                                recognizer = recognizer,
+                                                source = bmp,
+                                                filters = activeFilters,
+                                                boundingBoxScale = activeBoxScale,
+                                                scanFiveAngles = shouldScanFiveAngles
+                                            )
                                         processed = redactedResult
                                         totalFilteredWords += wordsInItem
 
@@ -1401,6 +1415,31 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                 )
             }
 
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = !isProcessing) {
+                        val next = !scanFiveAngles
+                        scanFiveAngles = next
+                        persistCurrent(fiveAngles = next)
+                    },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Checkbox(
+                    checked = scanFiveAngles,
+                    enabled = !isProcessing,
+                    onCheckedChange = { checked ->
+                        scanFiveAngles = checked
+                        persistCurrent(fiveAngles = checked)
+                    }
+                )
+                Text(
+                    text = "Scan from 5 angles",
+                    color = androidx.compose.ui.graphics.Color.White,
+                    fontSize = 14.sp
+                )
+            }
+
             if (summaryResultText.isNotEmpty()) {
                 Text(
                     text = summaryResultText,
@@ -1459,14 +1498,6 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                         onClick = { handleGearPressed() },
                         enabled = true
                     )
-                    if (countdownSeconds != null) {
-                        Text(
-                            text = "$countdownSeconds",
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = androidx.compose.ui.graphics.Color.White
-                        )
-                    }
                 }
 
                 Button(
@@ -1951,11 +1982,69 @@ private fun findMatchedSpansInEntries(entries: List<CharEntry>, filter: FilterCo
     return spans
 }
 
+private fun rotateBitmapForScan(source: Bitmap, angleDegrees: Float): Pair<Bitmap, Matrix> {
+    val srcW = source.width
+    val srcH = source.height
+    val forwardMatrix = Matrix().apply {
+        postRotate(angleDegrees, srcW / 2f, srcH / 2f)
+    }
+    val mappedBounds = RectF(0f, 0f, srcW.toFloat(), srcH.toFloat())
+    forwardMatrix.mapRect(mappedBounds)
+    forwardMatrix.postTranslate(-mappedBounds.left, -mappedBounds.top)
+
+    val outW = mappedBounds.width().roundToInt().coerceAtLeast(1)
+    val outH = mappedBounds.height().roundToInt().coerceAtLeast(1)
+    val rotated = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(rotated)
+    canvas.drawColor(Color.WHITE)
+    canvas.drawBitmap(source, forwardMatrix, null)
+
+    val inverseMatrix = Matrix()
+    forwardMatrix.invert(inverseMatrix)
+    return Pair(rotated, inverseMatrix)
+}
+
+private fun mapRectToSourceSpace(rect: Rect, inverseMatrix: Matrix, sourceWidth: Int, sourceHeight: Int): Rect {
+    val corners = floatArrayOf(
+        rect.left.toFloat(), rect.top.toFloat(),
+        rect.right.toFloat(), rect.top.toFloat(),
+        rect.right.toFloat(), rect.bottom.toFloat(),
+        rect.left.toFloat(), rect.bottom.toFloat()
+    )
+    inverseMatrix.mapPoints(corners)
+
+    var minX = Float.POSITIVE_INFINITY
+    var minY = Float.POSITIVE_INFINITY
+    var maxX = Float.NEGATIVE_INFINITY
+    var maxY = Float.NEGATIVE_INFINITY
+
+    var i = 0
+    while (i < corners.size) {
+        val x = corners[i]
+        val y = corners[i + 1]
+        if (x < minX) minX = x
+        if (y < minY) minY = y
+        if (x > maxX) maxX = x
+        if (y > maxY) maxY = y
+        i += 2
+    }
+
+    return Rect(
+        minX.toInt().coerceIn(0, sourceWidth),
+        minY.toInt().coerceIn(0, sourceHeight),
+        maxX.toInt().coerceIn(0, sourceWidth),
+        maxY.toInt().coerceIn(0, sourceHeight)
+    )
+}
+
 private fun entrySpanToRect(
     entries: List<CharEntry>,
     span: IntRange,
-    bitmapWidth: Int,
-    bitmapHeight: Int,
+    rotatedWidth: Int,
+    rotatedHeight: Int,
+    inverseMatrix: Matrix,
+    sourceWidth: Int,
+    sourceHeight: Int,
     scaleFactor: Float
 ): Rect? {
     var merged: Rect? = null
@@ -1969,32 +2058,27 @@ private fun entrySpanToRect(
             }
         }
     }
-    return merged?.let { expandRectScaled(it, bitmapWidth, bitmapHeight, scaleFactor) }
+    val mapped = merged?.let { mapRectToSourceSpace(it, inverseMatrix, sourceWidth, sourceHeight) } ?: return null
+    return expandRectScaled(mapped, sourceWidth, sourceHeight, scaleFactor)
 }
 
-fun redactBitmapSync(
+private fun collectMatchesForAngle(
     recognizer: TextRecognizer,
-    source: Bitmap,
+    angleBitmap: Bitmap,
+    inverseMatrix: Matrix,
+    sourceWidth: Int,
+    sourceHeight: Int,
     filters: List<FilterConfig>,
-    boundingBoxScale: Float = 2f
-): Pair<Bitmap, Int> {
-    val resultBitmap = source.copy(Bitmap.Config.ARGB_8888, true)
-    val canvas = Canvas(resultBitmap)
-    val paint = Paint().apply {
-        style = Paint.Style.FILL
-        isAntiAlias = false
-    }
-
-    val visionText = Tasks.await(recognizer.process(InputImage.fromBitmap(source, 0)))
-    var filteredWordsCount = 0
+    boundingBoxScale: Float
+): Pair<List<ColoredRect>, Int> {
+    val visionText = Tasks.await(recognizer.process(InputImage.fromBitmap(angleBitmap, 0)))
+    val rects = mutableListOf<ColoredRect>()
+    var matchCount = 0
 
     for (block in visionText.textBlocks) {
         for (line in block.lines) {
             val entries = buildLineCharEntries(line)
             if (entries.isEmpty()) continue
-
-            val rectsToDraw = mutableListOf<ColoredRect>()
-            var lineMatchCount = 0
 
             for (filter in filters) {
                 val matchedSpans = findMatchedSpansInEntries(entries, filter)
@@ -2011,27 +2095,86 @@ fun redactBitmapSync(
                     entrySpanToRect(
                         entries = entries,
                         span = span,
-                        bitmapWidth = resultBitmap.width,
-                        bitmapHeight = resultBitmap.height,
+                        rotatedWidth = angleBitmap.width,
+                        rotatedHeight = angleBitmap.height,
+                        inverseMatrix = inverseMatrix,
+                        sourceWidth = sourceWidth,
+                        sourceHeight = sourceHeight,
                         scaleFactor = boundingBoxScale
                     )?.let { rect ->
-                        rectsToDraw.add(ColoredRect(rect = rect, colorInt = colorInt))
-                        lineMatchCount++
+                        rects.add(ColoredRect(rect = rect, colorInt = colorInt))
+                        matchCount++
                     }
-                }
-            }
-
-            if (lineMatchCount > 0) {
-                filteredWordsCount += lineMatchCount
-                for (item in rectsToDraw) {
-                    paint.color = item.colorInt
-                    canvas.drawRect(item.rect, paint)
                 }
             }
         }
     }
 
-    return Pair(resultBitmap, filteredWordsCount)
+    return Pair(rects, matchCount)
+}
+
+fun redactBitmapSync(
+    recognizer: TextRecognizer,
+    source: Bitmap,
+    filters: List<FilterConfig>,
+    boundingBoxScale: Float = 2f,
+    scanFiveAngles: Boolean = false
+): Pair<Bitmap, Int> {
+    val resultBitmap = source.copy(Bitmap.Config.ARGB_8888, true)
+    val canvas = Canvas(resultBitmap)
+    val paint = Paint().apply {
+        style = Paint.Style.FILL
+        isAntiAlias = false
+    }
+
+    val anglesToScan = if (scanFiveAngles) FIVE_SCAN_ANGLES else listOf(0f)
+    val allRects = mutableListOf<ColoredRect>()
+    var totalMatches = 0
+
+    for (angle in anglesToScan) {
+        if (angle == 0f) {
+            val identity = Matrix()
+            val (rects, count) = collectMatchesForAngle(
+                recognizer = recognizer,
+                angleBitmap = source,
+                inverseMatrix = identity,
+                sourceWidth = resultBitmap.width,
+                sourceHeight = resultBitmap.height,
+                filters = filters,
+                boundingBoxScale = boundingBoxScale
+            )
+            allRects.addAll(rects)
+            totalMatches += count
+        } else {
+            var rotatedBmp: Bitmap? = null
+            try {
+                val (rot, invMatrix) = rotateBitmapForScan(source, angle)
+                rotatedBmp = rot
+                val (rects, count) = collectMatchesForAngle(
+                    recognizer = recognizer,
+                    angleBitmap = rotatedBmp,
+                    inverseMatrix = invMatrix,
+                    sourceWidth = resultBitmap.width,
+                    sourceHeight = resultBitmap.height,
+                    filters = filters,
+                    boundingBoxScale = boundingBoxScale
+                )
+                allRects.addAll(rects)
+                totalMatches += count
+            } finally {
+                rotatedBmp?.let {
+                    if (!it.isRecycled) it.recycle()
+                }
+            }
+        }
+    }
+
+    for (item in allRects) {
+        paint.color = item.colorInt
+        canvas.drawRect(item.rect, paint)
+    }
+
+    return Pair(resultBitmap, totalMatches)
 }
 
 private fun loadSafeScaledBitmap(context: Context, uri: Uri, maxDimension: Int): Bitmap {
