@@ -131,6 +131,12 @@ private data class ColoredRect(
     val colorInt: Int
 )
 
+private data class CharEntry(
+    val ch: Char,
+    val lowerCh: Char,
+    val box: Rect?
+)
+
 data class FilterConfig(
     val letters: String,
     val endsWith: Boolean,
@@ -1670,19 +1676,94 @@ private fun expandRect2x(rect: Rect, boundsWidth: Int, boundsHeight: Int): Rect 
     return Rect(left, top, right, bottom)
 }
 
-private fun isAlphabetChar(ch: Char?): Boolean {
-    return ch != null && ch.isLetter()
+/**
+ * Strictly checks only English alphabet letters (a-z and A-Z).
+ * Symbols like '/', '^', '>', '_', '(', '[', digits, and spaces return false.
+ */
+private fun isEnglishAlphabet(ch: Char?): Boolean {
+    if (ch == null) return false
+    return (ch in 'a'..'z') || (ch in 'A'..'Z')
 }
 
-private fun findMatchedSpansForFilter(rawLower: String, filter: FilterConfig): List<IntRange> {
-    val query = filter.letters
-    if (rawLower.isEmpty() || query.isEmpty() || rawLower.length < query.length) return emptyList()
+/**
+ * Builds an ordered list of every character in a detected line along with its bounding box.
+ * Separating letters from symbols at the line level prevents ML Kit symbol-merging
+ * (e.g., "////msooms////" or "^msooms^") from hiding or shifting letter boxes.
+ */
+private fun buildLineCharEntries(line: Text.Line): List<CharEntry> {
+    val entries = mutableListOf<CharEntry>()
+    val elements = line.elements
+
+    for (elemIdx in elements.indices) {
+        val element = elements[elemIdx]
+        val rawText = element.text
+        if (rawText.isEmpty()) continue
+
+        val symbols = element.symbols
+        val elemBox = element.boundingBox
+
+        if (symbols.size == rawText.length) {
+            for (i in rawText.indices) {
+                val c = rawText[i]
+                val symBox = symbols[i].boundingBox ?: estimateCharBox(elemBox, i, rawText.length)
+                entries.add(CharEntry(ch = c, lowerCh = c.lowercaseChar(), box = symBox))
+            }
+        } else {
+            for (i in rawText.indices) {
+                val c = rawText[i]
+                val estBox = estimateCharBox(elemBox, i, rawText.length)
+                entries.add(CharEntry(ch = c, lowerCh = c.lowercaseChar(), box = estBox))
+            }
+        }
+
+        if (elemIdx < elements.lastIndex) {
+            entries.add(CharEntry(ch = ' ', lowerCh = ' ', box = null))
+        }
+    }
+
+    return entries
+}
+
+private fun estimateCharBox(elemBox: Rect?, index: Int, totalLength: Int): Rect? {
+    if (elemBox == null || totalLength <= 0) return null
+    val charWidth = elemBox.width().toFloat() / totalLength.toFloat()
+    val left = (elemBox.left + index * charWidth).toInt()
+    val right = (elemBox.left + (index + 1) * charWidth).toInt().coerceAtLeast(left + 1)
+    return Rect(left, elemBox.top, right, elemBox.bottom)
+}
+
+/**
+ * Expands a matched letter span to the full contiguous English alphabet word (a-z / A-Z)
+ * around it for Sal Mode, stopping cleanly at any symbol or whitespace.
+ */
+private fun expandSpanToAlphabetWord(entries: List<CharEntry>, span: IntRange): IntRange {
+    var start = span.first
+    while (start > 0 && isEnglishAlphabet(entries[start - 1].ch)) {
+        start--
+    }
+    var end = span.last
+    while (end < entries.lastIndex && isEnglishAlphabet(entries[end + 1].ch)) {
+        end++
+    }
+    return start..end
+}
+
+private fun findMatchedSpansInEntries(entries: List<CharEntry>, filter: FilterConfig): List<IntRange> {
+    val query = filter.letters.lowercase()
+    if (entries.isEmpty() || query.isEmpty() || entries.size < query.length) return emptyList()
+
+    val lineLower = buildString(entries.size) {
+        for (entry in entries) {
+            append(entry.lowerCh)
+        }
+    }
+
     val spans = mutableListOf<IntRange>()
 
     if (filter.contains) {
         var searchFrom = 0
-        while (searchFrom <= rawLower.length - query.length) {
-            val idx = rawLower.indexOf(query, searchFrom)
+        while (searchFrom <= lineLower.length - query.length) {
+            val idx = lineLower.indexOf(query, searchFrom)
             if (idx == -1) break
             spans.add(idx until (idx + query.length))
             searchFrom = idx + 1
@@ -1692,12 +1773,12 @@ private fun findMatchedSpansForFilter(rawLower: String, filter: FilterConfig): L
 
     if (filter.startsWith) {
         var searchFrom = 0
-        while (searchFrom <= rawLower.length - query.length) {
-            val idx = rawLower.indexOf(query, searchFrom)
+        while (searchFrom <= lineLower.length - query.length) {
+            val idx = lineLower.indexOf(query, searchFrom)
             if (idx == -1) break
-            val prevChar = rawLower.getOrNull(idx - 1)
-            val afterMatchChar = rawLower.getOrNull(idx + query.length)
-            if (!isAlphabetChar(prevChar) && !isAlphabetChar(afterMatchChar)) {
+            val prevChar = entries.getOrNull(idx - 1)?.ch
+            // If there is NO English alphabet letter (a-z / A-Z) right before the match, redact it
+            if (!isEnglishAlphabet(prevChar)) {
                 val span = idx until (idx + query.length)
                 if (spans.none { it == span }) {
                     spans.add(span)
@@ -1710,16 +1791,16 @@ private fun findMatchedSpansForFilter(rawLower: String, filter: FilterConfig): L
     if (filter.endsWith) {
         val lastChar = query.last()
         var searchFrom = 0
-        while (searchFrom <= rawLower.length - query.length) {
-            val idx = rawLower.indexOf(query, searchFrom)
+        while (searchFrom <= lineLower.length - query.length) {
+            val idx = lineLower.indexOf(query, searchFrom)
             if (idx == -1) break
-            val prevChar = rawLower.getOrNull(idx - 1)
             var runEnd = idx + query.length
-            while (runEnd < rawLower.length && rawLower[runEnd] == lastChar) {
+            while (runEnd < lineLower.length && lineLower[runEnd] == lastChar) {
                 runEnd++
             }
-            val nextChar = rawLower.getOrNull(runEnd)
-            if (!isAlphabetChar(prevChar) && !isAlphabetChar(nextChar)) {
+            val nextChar = entries.getOrNull(runEnd)?.ch
+            // Redact if no new English alphabet letter (a-z / A-Z) follows the ending/repeated letter
+            if (!isEnglishAlphabet(nextChar)) {
                 val span = idx until runEnd
                 if (spans.none { it == span }) {
                     spans.add(span)
@@ -1732,39 +1813,24 @@ private fun findMatchedSpansForFilter(rawLower: String, filter: FilterConfig): L
     return spans
 }
 
-private fun spanToRect(
-    element: Text.Element,
+private fun entrySpanToRect(
+    entries: List<CharEntry>,
     span: IntRange,
-    rawLength: Int,
     bitmapWidth: Int,
     bitmapHeight: Int
 ): Rect? {
-    val rawText = element.text
-    val symbols = element.symbols
-
-    if (symbols.size == rawText.length) {
-        var merged: Rect? = null
-        for (rawIdx in span) {
-            if (rawIdx in symbols.indices) {
-                symbols[rawIdx].boundingBox?.let { symBox ->
-                    merged = if (merged == null) Rect(symBox) else {
-                        merged!!.union(symBox)
-                        merged
-                    }
+    var merged: Rect? = null
+    for (idx in span) {
+        if (idx in entries.indices) {
+            entries[idx].box?.let { charBox ->
+                merged = if (merged == null) Rect(charBox) else {
+                    merged!!.union(charBox)
+                    merged
                 }
             }
         }
-        if (merged != null) {
-            return expandRect2x(merged!!, bitmapWidth, bitmapHeight)
-        }
     }
-
-    val box = element.boundingBox ?: return null
-    if (rawLength <= 0) return null
-    val charWidth = box.width().toFloat() / rawLength.toFloat()
-    val left = (box.left + span.first * charWidth).toInt()
-    val right = (box.left + (span.last + 1) * charWidth).toInt()
-    return expandRect2x(Rect(left, box.top, right, box.bottom), bitmapWidth, bitmapHeight)
+    return merged?.let { expandRect2x(it, bitmapWidth, bitmapHeight) }
 }
 
 fun redactBitmapSync(
@@ -1784,47 +1850,41 @@ fun redactBitmapSync(
 
     for (block in visionText.textBlocks) {
         for (line in block.lines) {
-            for (element in line.elements) {
-                val rawLower = element.text.lowercase()
-                if (rawLower.isEmpty()) continue
+            val entries = buildLineCharEntries(line)
+            if (entries.isEmpty()) continue
 
-                var wordMatched = false
-                val rectsToDraw = mutableListOf<ColoredRect>()
+            val rectsToDraw = mutableListOf<ColoredRect>()
+            var lineMatchCount = 0
 
-                for (filter in filters) {
-                    val spans = findMatchedSpansForFilter(rawLower, filter)
-                    if (spans.isNotEmpty()) {
-                        wordMatched = true
-                        val colorInt = colorNameToAndroidColor(filter.colorName)
-                        if (filter.mode == MODE_LETRA) {
-                            for (span in spans) {
-                                spanToRect(
-                                    element = element,
-                                    span = span,
-                                    rawLength = rawLower.length,
-                                    bitmapWidth = resultBitmap.width,
-                                    bitmapHeight = resultBitmap.height
-                                )?.let { rectsToDraw.add(ColoredRect(it, colorInt)) }
-                            }
-                        } else {
-                            element.boundingBox?.let { wordBox ->
-                                rectsToDraw.add(
-                                    ColoredRect(
-                                        rect = expandRect2x(wordBox, resultBitmap.width, resultBitmap.height),
-                                        colorInt = colorInt
-                                    )
-                                )
-                            }
-                        }
-                    }
+            for (filter in filters) {
+                val matchedSpans = findMatchedSpansInEntries(entries, filter)
+                if (matchedSpans.isEmpty()) continue
+
+                val colorInt = colorNameToAndroidColor(filter.colorName)
+                val targetSpans = if (filter.mode == MODE_SAL) {
+                    matchedSpans.map { expandSpanToAlphabetWord(entries, it) }.distinct()
+                } else {
+                    matchedSpans
                 }
 
-                if (wordMatched) {
-                    filteredWordsCount++
-                    for (item in rectsToDraw) {
-                        paint.color = item.colorInt
-                        canvas.drawRect(item.rect, paint)
+                for (span in targetSpans) {
+                    entrySpanToRect(
+                        entries = entries,
+                        span = span,
+                        bitmapWidth = resultBitmap.width,
+                        bitmapHeight = resultBitmap.height
+                    )?.let { rect ->
+                        rectsToDraw.add(ColoredRect(rect = rect, colorInt = colorInt))
+                        lineMatchCount++
                     }
+                }
+            }
+
+            if (lineMatchCount > 0) {
+                filteredWordsCount += lineMatchCount
+                for (item in rectsToDraw) {
+                    paint.color = item.colorInt
+                    canvas.drawRect(item.rect, paint)
                 }
             }
         }
