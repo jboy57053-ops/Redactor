@@ -118,13 +118,37 @@ private const val KEY_BOUNDING_BOX_SCALE = "bounding_box_scale"
 const val MODE_SAL = "Sal Mode"
 const val MODE_LETRA = "Letra Mode"
 private const val MAX_SELECTED_PHOTOS = 85
-private const val PREVIEW_MAX_DIMENSION = 1000
 
-private val DIMENSION_PRESETS = listOf(1000, 1400, 1600, 2000)
+private val DIMENSION_PRESETS = listOf(400, 600, 800, 1200, 1500, 2000, 2500, 3000)
 private val PDF_RESOLUTION_PRESETS = listOf(450, 960, 2100, 2400, 3000, 3500)
 private val COLOR_OPTIONS = listOf("White", "Black", "Red", "Green", "Blue")
 private val BOUNDING_BOX_SCALE_STEPS = listOf(1f, 1.2f, 1.35f, 1.5f, 1.75f, 1.85f, 1.9f, 2f, 2.25f, 2.5f)
 private val FIVE_SCAN_ANGLES = listOf(0f, 45f, 90f, -45f, -90f)
+
+private object PptxSlideCache {
+    @Volatile
+    private var cachedUri: Uri? = null
+
+    @Volatile
+    private var cachedSlides: List<List<String>> = emptyList()
+
+    @Synchronized
+    fun getOrLoad(context: Context, uri: Uri): List<List<String>> {
+        if (cachedUri == uri && cachedSlides.isNotEmpty()) {
+            return cachedSlides
+        }
+        val parsed = extractPptxSlides(context, uri)
+        cachedUri = uri
+        cachedSlides = parsed
+        return parsed
+    }
+
+    @Synchronized
+    fun clear() {
+        cachedUri = null
+        cachedSlides = emptyList()
+    }
+}
 
 private fun formatScaleLabel(value: Float): String {
     val roundedInt = value.roundToInt()
@@ -240,8 +264,12 @@ fun loadSavedPrefs(context: Context): SavedSettings {
         mode = prefs.getString(KEY_MODE_2, MODE_SAL) ?: MODE_SAL,
         colorName = prefs.getString(KEY_COLOR_2, "Black") ?: "Black"
     )
-    val savedDim = prefs.getInt(KEY_MAX_DIMENSION, 1600)
-    val validDim = if (savedDim in DIMENSION_PRESETS) savedDim else 1600
+    val savedDim = prefs.getInt(KEY_MAX_DIMENSION, 1200)
+    val validDim = if (savedDim in DIMENSION_PRESETS) {
+        savedDim
+    } else {
+        DIMENSION_PRESETS.minByOrNull { abs(it - savedDim) } ?: 1200
+    }
 
     val savedPdfRes = prefs.getInt(KEY_PDF_IMAGE_RESOLUTION, 2100)
     val validPdfRes = if (savedPdfRes in PDF_RESOLUTION_PRESETS) savedPdfRes else 2100
@@ -563,7 +591,8 @@ private fun WavyProgressIndicator(
 
     var phase by remember { mutableFloatStateOf(0f) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(isActiveWave) {
+        if (!isActiveWave) return@LaunchedEffect
         var lastNanos = 0L
         val baseRadiansPerSecond = (2.0 * PI * 1.15).toFloat()
         while (true) {
@@ -600,7 +629,7 @@ private fun WavyProgressIndicator(
             val waveAmp = baseAmp * amplitudeFactor
             val wavelength = 28.dp.toPx().coerceAtLeast(14f)
             val path = Path()
-            val steps = ((activeW / 3f).toInt()).coerceAtLeast(4)
+            val steps = ((activeW / 6f).toInt()).coerceAtLeast(4)
 
             for (s in 0..steps) {
                 val x = (activeW * s) / steps.toFloat()
@@ -753,16 +782,26 @@ private fun FilterEditorSection(
     }
 }
 
-private fun createPreviewCopy(source: Bitmap, maxDimension: Int): Bitmap {
+fun scaleBitmapToMaxDimension(source: Bitmap, maxDimension: Int): Bitmap {
+    if (maxDimension <= 0) {
+        return source.copy(Bitmap.Config.ARGB_8888, false)
+    }
     val w = source.width
     val h = source.height
     if (w <= maxDimension && h <= maxDimension) {
         return source.copy(Bitmap.Config.ARGB_8888, false)
     }
     val scale = maxDimension.toFloat() / maxOf(w, h).toFloat()
-    val targetW = (w * scale).toInt().coerceAtLeast(1)
-    val targetH = (h * scale).toInt().coerceAtLeast(1)
+    val targetW = (w * scale).roundToInt().coerceAtLeast(1)
+    val targetH = (h * scale).roundToInt().coerceAtLeast(1)
     return Bitmap.createScaledBitmap(source, targetW, targetH, true)
+}
+
+private fun replacePreviewBitmap(current: Bitmap?, next: Bitmap?): Bitmap? {
+    if (current != null && current !== next && !current.isRecycled) {
+        current.recycle()
+    }
+    return next
 }
 
 private fun resolveMediaStoreImageUri(context: Context, uri: Uri): Uri {
@@ -874,12 +913,15 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
     DisposableEffect(Unit) {
         onDispose {
             hideTargetLetters = true
+            previewBitmap = replacePreviewBitmap(previewBitmap, null)
+            PptxSlideCache.clear()
         }
     }
 
     LaunchedEffect(screenshotTick) {
         val captured = LatestScreenCapture.latestResult.getAndSet(null)
         if (captured != null) {
+            PptxSlideCache.clear()
             selectionSource = SelectionSource.NONE
             selectedUris = emptyList()
             selectedDocUri = null
@@ -890,7 +932,8 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
             progressPercent = 100
             photosProcessedCount = 1
             totalPhotosCount = 1
-            previewBitmap = createPreviewCopy(captured.bitmap, PREVIEW_MAX_DIMENSION)
+            val scaledCapture = scaleBitmapToMaxDimension(captured.bitmap, maxDimension)
+            previewBitmap = replacePreviewBitmap(previewBitmap, scaledCapture)
             summaryResultText = "${captured.filteredWordsCount} Words have been filtered (Screen Capture)"
             if (!captured.bitmap.isRecycled) {
                 captured.bitmap.recycle()
@@ -923,7 +966,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
             selectedUris = selectedUris.filterNot { it in toRemove }
             if (selectedUris.isEmpty() && selectionSource == SelectionSource.IMAGES) {
                 selectionSource = SelectionSource.NONE
-                previewBitmap = null
+                previewBitmap = replacePreviewBitmap(previewBitmap, null)
                 currentIndex = 0
             }
             Toast.makeText(context, "Original images deleted", Toast.LENGTH_SHORT).show()
@@ -999,6 +1042,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = MAX_SELECTED_PHOTOS)
     ) { uris: List<Uri> ->
         if (uris.isNotEmpty()) {
+            PptxSlideCache.clear()
             selectionSource = SelectionSource.IMAGES
             selectedUris = uris.take(MAX_SELECTED_PHOTOS)
             selectedDocUri = null
@@ -1006,7 +1050,8 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
             currentIndex = 0
             summaryResultText = ""
             showProgressUi = false
-            previewBitmap = loadSafeScaledBitmap(context, selectedUris[0], maxDimension = PREVIEW_MAX_DIMENSION)
+            val nextPreview = loadSafeScaledBitmap(context, selectedUris[0], maxDimension = maxDimension)
+            previewBitmap = replacePreviewBitmap(previewBitmap, nextPreview)
         }
     }
 
@@ -1016,9 +1061,12 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         if (uri != null) {
             scope.launch(Dispatchers.IO) {
                 try {
+                    if (!isPdfUri(context, uri)) {
+                        PptxSlideCache.getOrLoad(context, uri)
+                    }
                     val pages = inspectDocumentPageCount(context, uri)
                     val firstPreview = if (pages > 0) {
-                        renderDocumentPageBitmap(context, uri, pageIndex = 0, targetDimension = PREVIEW_MAX_DIMENSION)
+                        renderDocumentPageBitmap(context, uri, pageIndex = 0, targetDimension = maxDimension)
                     } else {
                         null
                     }
@@ -1031,7 +1079,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                             currentIndex = 0
                             summaryResultText = ""
                             showProgressUi = false
-                            previewBitmap = firstPreview
+                            previewBitmap = replacePreviewBitmap(previewBitmap, firstPreview)
                         } else {
                             Toast.makeText(
                                 context,
@@ -1138,9 +1186,10 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                     .background(androidx.compose.ui.graphics.Color(0xFF1A1D24)),
                 contentAlignment = Alignment.Center
             ) {
-                if (previewBitmap != null) {
+                val activePreview = previewBitmap
+                if (activePreview != null && !activePreview.isRecycled) {
                     Image(
-                        bitmap = previewBitmap!!.asImageBitmap(),
+                        bitmap = activePreview.asImageBitmap(),
                         contentDescription = "Preview",
                         modifier = Modifier.fillMaxSize(),
                         contentScale = ContentScale.Fit
@@ -1162,15 +1211,17 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                                 scope.launch(Dispatchers.IO) {
                                     val bmp = when (selectionSource) {
                                         SelectionSource.IMAGES ->
-                                            loadSafeScaledBitmap(context, selectedUris[targetIdx], PREVIEW_MAX_DIMENSION)
+                                            loadSafeScaledBitmap(context, selectedUris[targetIdx], maxDimension)
                                         SelectionSource.DOCUMENT ->
                                             selectedDocUri?.let {
-                                                renderDocumentPageBitmap(context, it, targetIdx, PREVIEW_MAX_DIMENSION)
+                                                renderDocumentPageBitmap(context, it, targetIdx, maxDimension)
                                             }
                                         SelectionSource.NONE -> null
                                     }
                                     withContext(Dispatchers.Main) {
-                                        if (bmp != null) previewBitmap = bmp
+                                        if (bmp != null) {
+                                            previewBitmap = replacePreviewBitmap(previewBitmap, bmp)
+                                        }
                                     }
                                 }
                             }
@@ -1194,15 +1245,17 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                                 scope.launch(Dispatchers.IO) {
                                     val bmp = when (selectionSource) {
                                         SelectionSource.IMAGES ->
-                                            loadSafeScaledBitmap(context, selectedUris[targetIdx], PREVIEW_MAX_DIMENSION)
+                                            loadSafeScaledBitmap(context, selectedUris[targetIdx], maxDimension)
                                         SelectionSource.DOCUMENT ->
                                             selectedDocUri?.let {
-                                                renderDocumentPageBitmap(context, it, targetIdx, PREVIEW_MAX_DIMENSION)
+                                                renderDocumentPageBitmap(context, it, targetIdx, maxDimension)
                                             }
                                         SelectionSource.NONE -> null
                                     }
                                     withContext(Dispatchers.Main) {
-                                        if (bmp != null) previewBitmap = bmp
+                                        if (bmp != null) {
+                                            previewBitmap = replacePreviewBitmap(previewBitmap, bmp)
+                                        }
                                     }
                                 }
                             }
@@ -1248,7 +1301,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                     if (activeFilters.isEmpty()) return@Button
 
                     val sourceSnapshot = selectionSource
-                    val urisSnapshot = selectedUris.toList()
+                    val urisSnapshot = selectedUris
                     val docUriSnapshot = selectedDocUri
                     val total = totalSelectedItems
                     val targetMaxDim = maxDimension
@@ -1313,10 +1366,10 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                                         }
 
                                         if (index == total - 1) {
-                                            val smallPreview = createPreviewCopy(processed, PREVIEW_MAX_DIMENSION)
+                                            val smallPreview = scaleBitmapToMaxDimension(processed, targetMaxDim)
                                             withContext(Dispatchers.Main) {
                                                 currentIndex = index
-                                                previewBitmap = smallPreview
+                                                previewBitmap = replacePreviewBitmap(previewBitmap, smallPreview)
                                             }
                                         }
                                     }
@@ -1356,7 +1409,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                                                 context.contentResolver,
                                                 distinctToDelete
                                             )
-                                            pendingDeleteUris = urisSnapshot.toList()
+                                            pendingDeleteUris = urisSnapshot
                                             deletePermissionLauncher.launch(
                                                 IntentSenderRequest.Builder(deleteIntent.intentSender).build()
                                             )
@@ -1693,7 +1746,7 @@ private fun inspectDocumentPageCount(context: Context, uri: Uri): Int {
             }
         } ?: 0
     } else {
-        extractPptxSlides(context, uri).size
+        PptxSlideCache.getOrLoad(context, uri).size
     }
 }
 
@@ -1774,7 +1827,7 @@ private fun renderDocumentPageBitmap(
     return if (isPdfUri(context, uri)) {
         renderPdfPage(context, uri, pageIndex, targetDimension)
     } else {
-        val slides = extractPptxSlides(context, uri)
+        val slides = PptxSlideCache.getOrLoad(context, uri)
         val lines = slides.getOrNull(pageIndex) ?: return null
         renderSlideToBitmap(lines, pageIndex + 1, targetDimension)
     }
@@ -2040,8 +2093,6 @@ private fun mapRectToSourceSpace(rect: Rect, inverseMatrix: Matrix, sourceWidth:
 private fun entrySpanToRect(
     entries: List<CharEntry>,
     span: IntRange,
-    rotatedWidth: Int,
-    rotatedHeight: Int,
     inverseMatrix: Matrix,
     sourceWidth: Int,
     sourceHeight: Int,
@@ -2095,8 +2146,6 @@ private fun collectMatchesForAngle(
                     entrySpanToRect(
                         entries = entries,
                         span = span,
-                        rotatedWidth = angleBitmap.width,
-                        rotatedHeight = angleBitmap.height,
                         inverseMatrix = inverseMatrix,
                         sourceWidth = sourceWidth,
                         sourceHeight = sourceHeight,
