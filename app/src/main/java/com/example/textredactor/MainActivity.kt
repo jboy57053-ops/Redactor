@@ -19,8 +19,10 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -68,6 +70,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -92,6 +95,8 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 const val EXTRA_FROM_SCREENSHOT_REDACTOR = "extra_from_screenshot_redactor"
+private const val DOUBLE_TAP_WINDOW_MS = 400L
+private const val MAX_HISTORY_ITEMS = 100
 
 private const val PREFS_NAME = "text_redactor_prefs"
 
@@ -114,6 +119,8 @@ private const val KEY_PDF_IMAGE_RESOLUTION = "pdf_image_resolution"
 private const val KEY_AUTO_DELETE_ORIGINAL = "auto_delete_original"
 private const val KEY_SCAN_FIVE_ANGLES = "scan_five_angles"
 private const val KEY_BOUNDING_BOX_SCALE = "bounding_box_scale"
+private const val KEY_SCREENSHOT_REDUCTION_PERCENT = "screenshot_reduction_percent"
+private const val KEY_REDACTION_HISTORY = "redaction_history"
 
 const val MODE_SAL = "Sal Mode"
 const val MODE_LETRA = "Letra Mode"
@@ -121,6 +128,7 @@ private const val MAX_SELECTED_PHOTOS = 85
 
 private val DIMENSION_PRESETS = listOf(400, 600, 800, 1200, 1500, 2000, 2500, 3000)
 private val PDF_RESOLUTION_PRESETS = listOf(450, 960, 2100, 2400, 3000, 3500)
+private val SCREENSHOT_REDUCTION_PERCENT_PRESETS = listOf(0, 10, 20, 25, 30, 40, 50, 60, 75)
 private val COLOR_OPTIONS = listOf("White", "Black", "Red", "Green", "Blue")
 private val BOUNDING_BOX_SCALE_STEPS = listOf(1f, 1.2f, 1.35f, 1.5f, 1.75f, 1.85f, 1.9f, 2f, 2.25f, 2.5f)
 private val FIVE_SCAN_ANGLES = listOf(0f, 45f, 90f, -45f, -90f)
@@ -197,7 +205,9 @@ data class SavedSettings(
     val pdfImageResolution: Int,
     val autoDeleteOriginal: Boolean,
     val scanFiveAngles: Boolean = false,
-    val boundingBoxScale: Float = 2f
+    val boundingBoxScale: Float = 2f,
+    val screenshotReductionPercent: Int = 0,
+    val historyFileNames: List<String> = emptyList()
 )
 
 fun buildActiveFilters(saved: SavedSettings): List<FilterConfig> {
@@ -219,12 +229,24 @@ private enum class SelectionSource {
 
 class MainActivity : ComponentActivity() {
     private var screenshotTick by mutableIntStateOf(0)
+    private var lastAccessibilityTapMs = 0L
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_FROM_SCREENSHOT_REDACTOR, false) == true) {
+            val now = SystemClock.elapsedRealtime()
+            val delta = now - lastAccessibilityTapMs
+            if (lastAccessibilityTapMs > 0L && delta in 1L..DOUBLE_TAP_WINDOW_MS) {
+                lastAccessibilityTapMs = 0L
+                screenshotTick++
+            } else {
+                lastAccessibilityTapMs = now
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (intent?.getBooleanExtra(EXTRA_FROM_SCREENSHOT_REDACTOR, false) == true) {
-            screenshotTick++
-        }
+        handleIncomingIntent(intent)
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface(
@@ -240,10 +262,26 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (intent.getBooleanExtra(EXTRA_FROM_SCREENSHOT_REDACTOR, false)) {
-            screenshotTick++
-        }
+        handleIncomingIntent(intent)
     }
+}
+
+private fun encodeHistory(names: List<String>): String {
+    return names.take(MAX_HISTORY_ITEMS).joinToString("\n") { it.replace("\n", " ") }
+}
+
+private fun decodeHistory(raw: String?): List<String> {
+    if (raw.isNullOrBlank()) return emptyList()
+    return raw.split("\n").map { it.trim() }.filter { it.isNotEmpty() }.take(MAX_HISTORY_ITEMS)
+}
+
+fun appendRedactedHistoryNames(context: Context, newNames: List<String>): List<String> {
+    if (newNames.isEmpty()) return loadSavedPrefs(context).historyFileNames
+    val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val existing = decodeHistory(prefs.getString(KEY_REDACTION_HISTORY, ""))
+    val updated = (newNames.reversed() + existing).distinct().take(MAX_HISTORY_ITEMS)
+    prefs.edit().putString(KEY_REDACTION_HISTORY, encodeHistory(updated)).apply()
+    return updated
 }
 
 fun loadSavedPrefs(context: Context): SavedSettings {
@@ -280,6 +318,15 @@ fun loadSavedPrefs(context: Context): SavedSettings {
     val rawScale = prefs.getFloat(KEY_BOUNDING_BOX_SCALE, 2f)
     val validScale = BOUNDING_BOX_SCALE_STEPS.minByOrNull { abs(it - rawScale) } ?: 2f
 
+    val savedReduction = prefs.getInt(KEY_SCREENSHOT_REDUCTION_PERCENT, 0)
+    val validReduction = if (savedReduction in SCREENSHOT_REDUCTION_PERCENT_PRESETS) {
+        savedReduction
+    } else {
+        SCREENSHOT_REDUCTION_PERCENT_PRESETS.minByOrNull { abs(it - savedReduction) } ?: 0
+    }
+
+    val history = decodeHistory(prefs.getString(KEY_REDACTION_HISTORY, ""))
+
     return SavedSettings(
         f1 = f1,
         f2 = f2,
@@ -287,7 +334,9 @@ fun loadSavedPrefs(context: Context): SavedSettings {
         pdfImageResolution = validPdfRes,
         autoDeleteOriginal = autoDelete,
         scanFiveAngles = scanFiveAngles,
-        boundingBoxScale = validScale
+        boundingBoxScale = validScale,
+        screenshotReductionPercent = validReduction,
+        historyFileNames = history
     )
 }
 
@@ -299,7 +348,9 @@ private fun savePrefs(
     pdfImageResolution: Int,
     autoDeleteOriginal: Boolean,
     scanFiveAngles: Boolean,
-    boundingBoxScale: Float
+    boundingBoxScale: Float,
+    screenshotReductionPercent: Int,
+    historyFileNames: List<String>
 ) {
     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         .edit()
@@ -320,7 +371,80 @@ private fun savePrefs(
         .putBoolean(KEY_AUTO_DELETE_ORIGINAL, autoDeleteOriginal)
         .putBoolean(KEY_SCAN_FIVE_ANGLES, scanFiveAngles)
         .putFloat(KEY_BOUNDING_BOX_SCALE, boundingBoxScale)
+        .putInt(KEY_SCREENSHOT_REDUCTION_PERCENT, screenshotReductionPercent)
+        .putString(KEY_REDACTION_HISTORY, encodeHistory(historyFileNames))
         .apply()
+}
+
+private fun resolveDisplayFileName(context: Context, uri: Uri, fallbackPrefix: String): String {
+    try {
+        context.contentResolver.query(
+            uri,
+            arrayOf(OpenableColumns.DISPLAY_NAME),
+            null,
+            null,
+            null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx != -1) {
+                    val name = cursor.getString(idx)?.trim()
+                    if (!name.isNullOrEmpty()) return name
+                }
+            }
+        }
+    } catch (_: Exception) {
+        // Fallback below
+    }
+    val tail = uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':')
+    return if (!tail.isNullOrBlank()) tail else "$fallbackPrefix.bin"
+}
+
+@Composable
+private fun ScreenshotResolutionRow(
+    reductionPercent: Int,
+    onCycleReduction: () -> Unit
+) {
+    Surface(
+        onClick = onCycleReduction,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        color = androidx.compose.ui.graphics.Color.Transparent,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "ScreenshotResolution",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = androidx.compose.ui.graphics.Color(0xFF12151C),
+                border = BorderStroke(1.dp, androidx.compose.ui.graphics.Color(0xFF3A4152))
+            ) {
+                Box(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "-$reductionPercent%",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = androidx.compose.ui.graphics.Color.White
+                    )
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -797,6 +921,17 @@ fun scaleBitmapToMaxDimension(source: Bitmap, maxDimension: Int): Bitmap {
     return Bitmap.createScaledBitmap(source, targetW, targetH, true)
 }
 
+fun reduceBitmapByPercentage(source: Bitmap, reductionPercent: Int): Bitmap {
+    val clampedReduction = reductionPercent.coerceIn(0, 90)
+    if (clampedReduction == 0) {
+        return source.copy(Bitmap.Config.ARGB_8888, false)
+    }
+    val keepFactor = (100f - clampedReduction) / 100f
+    val targetW = (source.width * keepFactor).roundToInt().coerceAtLeast(1)
+    val targetH = (source.height * keepFactor).roundToInt().coerceAtLeast(1)
+    return Bitmap.createScaledBitmap(source, targetW, targetH, true)
+}
+
 private fun replacePreviewBitmap(current: Bitmap?, next: Bitmap?): Bitmap? {
     if (current != null && current !== next && !current.isRecycled) {
         current.recycle()
@@ -866,6 +1001,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
     var selectionSource by remember { mutableStateOf(SelectionSource.NONE) }
     var selectedUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var selectedDocUri by remember { mutableStateOf<Uri?>(null) }
+    var selectedDocFileName by remember { mutableStateOf<String?>(null) }
     var docPageCount by remember { mutableStateOf(0) }
     var currentIndex by remember { mutableStateOf(0) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
@@ -880,6 +1016,8 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
     var autoDeleteOriginal by remember { mutableStateOf(initial.autoDeleteOriginal) }
     var scanFiveAngles by remember { mutableStateOf(initial.scanFiveAngles) }
     var boundingBoxScale by remember { mutableFloatStateOf(initial.boundingBoxScale) }
+    var screenshotReductionPercent by remember { mutableIntStateOf(initial.screenshotReductionPercent) }
+    var historyFileNames by remember { mutableStateOf(initial.historyFileNames) }
     var pendingDeleteUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
 
     var letters1 by remember { mutableStateOf(initial.f1.letters) }
@@ -919,12 +1057,14 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
     }
 
     LaunchedEffect(screenshotTick) {
+        if (screenshotTick <= 0) return@LaunchedEffect
         val captured = LatestScreenCapture.latestResult.getAndSet(null)
         if (captured != null) {
             PptxSlideCache.clear()
             selectionSource = SelectionSource.NONE
             selectedUris = emptyList()
             selectedDocUri = null
+            selectedDocFileName = null
             docPageCount = 0
             currentIndex = 0
             showProgressUi = true
@@ -932,8 +1072,12 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
             progressPercent = 100
             photosProcessedCount = 1
             totalPhotosCount = 1
-            val scaledCapture = scaleBitmapToMaxDimension(captured.bitmap, maxDimension)
-            previewBitmap = replacePreviewBitmap(previewBitmap, scaledCapture)
+            val reducedCapture = reduceBitmapByPercentage(captured.bitmap, screenshotReductionPercent)
+            val displayCapture = scaleBitmapToMaxDimension(reducedCapture, maxDimension)
+            if (reducedCapture !== displayCapture && !reducedCapture.isRecycled) {
+                reducedCapture.recycle()
+            }
+            previewBitmap = replacePreviewBitmap(previewBitmap, displayCapture)
             summaryResultText = "${captured.filteredWordsCount} Words have been filtered (Screen Capture)"
             if (!captured.bitmap.isRecycled) {
                 captured.bitmap.recycle()
@@ -996,7 +1140,9 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         pdfRes: Int = pdfImageResolution,
         autoDel: Boolean = autoDeleteOriginal,
         fiveAngles: Boolean = scanFiveAngles,
-        boxScale: Float = boundingBoxScale
+        boxScale: Float = boundingBoxScale,
+        screenshotReduction: Int = screenshotReductionPercent,
+        history: List<String> = historyFileNames
     ) {
         savePrefs(
             context = context,
@@ -1006,7 +1152,9 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
             pdfImageResolution = pdfRes,
             autoDeleteOriginal = autoDel,
             scanFiveAngles = fiveAngles,
-            boundingBoxScale = boxScale
+            boundingBoxScale = boxScale,
+            screenshotReductionPercent = screenshotReduction,
+            historyFileNames = history
         )
     }
 
@@ -1046,6 +1194,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
             selectionSource = SelectionSource.IMAGES
             selectedUris = uris.take(MAX_SELECTED_PHOTOS)
             selectedDocUri = null
+            selectedDocFileName = null
             docPageCount = 0
             currentIndex = 0
             summaryResultText = ""
@@ -1061,6 +1210,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         if (uri != null) {
             scope.launch(Dispatchers.IO) {
                 try {
+                    val docName = resolveDisplayFileName(context, uri, "Document")
                     if (!isPdfUri(context, uri)) {
                         PptxSlideCache.getOrLoad(context, uri)
                     }
@@ -1074,6 +1224,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                         if (pages > 0 && firstPreview != null) {
                             selectionSource = SelectionSource.DOCUMENT
                             selectedDocUri = uri
+                            selectedDocFileName = docName
                             selectedUris = emptyList()
                             docPageCount = pages
                             currentIndex = 0
@@ -1303,6 +1454,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                     val sourceSnapshot = selectionSource
                     val urisSnapshot = selectedUris
                     val docUriSnapshot = selectedDocUri
+                    val docNameSnapshot = selectedDocFileName
                     val total = totalSelectedItems
                     val targetMaxDim = maxDimension
                     val targetPdfRes = pdfImageResolution
@@ -1322,6 +1474,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                         var totalFilteredWords = 0
                         val directlyDeletedUris = mutableListOf<Uri>()
                         val needsPermissionUris = mutableListOf<Uri>()
+                        val recordedNames = mutableListOf<String>()
                         val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
 
                         try {
@@ -1355,6 +1508,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                                         saveImageToPictures(context, filename) { out ->
                                             processed.compress(Bitmap.CompressFormat.PNG, 100, out)
                                         }
+                                        recordedNames.add(filename)
 
                                         if (shouldDeleteOriginals && index in urisSnapshot.indices) {
                                             val sourceUri = urisSnapshot[index]
@@ -1395,7 +1549,16 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                                 }
                             }
 
+                            val historyEntries = buildList {
+                                if (sourceSnapshot == SelectionSource.DOCUMENT && !docNameSnapshot.isNullOrBlank()) {
+                                    add(docNameSnapshot)
+                                }
+                                addAll(recordedNames)
+                            }
+                            val updatedHistory = appendRedactedHistoryNames(context, historyEntries)
+
                             withContext(Dispatchers.Main) {
+                                historyFileNames = updatedHistory
                                 if (shouldDeleteOriginals) {
                                     val remaining = selectedUris.filterNot { it in directlyDeletedUris }
                                     selectedUris = remaining
@@ -1501,6 +1664,38 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                     color = androidx.compose.ui.graphics.Color.White
                 )
             }
+
+            if (historyFileNames.isNotEmpty()) {
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = androidx.compose.ui.graphics.Color(0xFF151820),
+                    border = BorderStroke(1.dp, androidx.compose.ui.graphics.Color(0xFF282E3D))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Redacted History",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = androidx.compose.ui.graphics.Color.White
+                        )
+                        historyFileNames.forEach { fileName ->
+                            Text(
+                                text = fileName,
+                                fontSize = 13.sp,
+                                color = androidx.compose.ui.graphics.Color(0xFFCBD2E1),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         AnimatedVisibility(
@@ -1598,6 +1793,18 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                 ) {
                     Text("ChangeMaxDimension: $maxDimension")
                 }
+
+                ScreenshotResolutionRow(
+                    reductionPercent = screenshotReductionPercent,
+                    onCycleReduction = {
+                        val currentIdx = SCREENSHOT_REDUCTION_PERCENT_PRESETS.indexOf(screenshotReductionPercent)
+                        val nextReduction = SCREENSHOT_REDUCTION_PERCENT_PRESETS[
+                            (currentIdx + 1) % SCREENSHOT_REDUCTION_PERCENT_PRESETS.size
+                        ]
+                        screenshotReductionPercent = nextReduction
+                        persistCurrent(screenshotReduction = nextReduction)
+                    }
+                )
 
                 if (showAdvanceSettings) {
                     Surface(
