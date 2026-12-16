@@ -4,17 +4,22 @@ import android.accessibilityservice.AccessibilityButtonController
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.ColorSpace
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.widget.Toast
 import androidx.annotation.RequiresApi
 import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicReference
+
+private const val DOUBLE_TAP_WINDOW_MS = 400L
 
 data class ScreenRedactionResult(
     val bitmap: Bitmap,
@@ -31,6 +36,7 @@ class ScreenRedactorAccessibilityService : AccessibilityService() {
     private val captureExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var buttonCallback: AccessibilityButtonController.AccessibilityButtonCallback? = null
+    private var lastTapElapsedMs = 0L
 
     private fun showToast(message: String) {
         mainHandler.post {
@@ -44,7 +50,14 @@ class ScreenRedactorAccessibilityService : AccessibilityService() {
             val callback = object : AccessibilityButtonController.AccessibilityButtonCallback() {
                 override fun onClicked(controller: AccessibilityButtonController) {
                     try {
-                        triggerScreenRedaction(Display.DEFAULT_DISPLAY)
+                        val now = SystemClock.elapsedRealtime()
+                        val delta = now - lastTapElapsedMs
+                        if (lastTapElapsedMs > 0L && delta in 1L..DOUBLE_TAP_WINDOW_MS) {
+                            lastTapElapsedMs = 0L
+                            triggerScreenRedaction(Display.DEFAULT_DISPLAY)
+                        } else {
+                            lastTapElapsedMs = now
+                        }
                     } catch (t: Throwable) {
                         showToast("Screen redaction failed: ${t.localizedMessage ?: t.javaClass.simpleName}")
                     }
@@ -71,9 +84,11 @@ class ScreenRedactorAccessibilityService : AccessibilityService() {
             object : TakeScreenshotCallback {
                 override fun onSuccess(screenshot: ScreenshotResult) {
                     var hwBitmap: Bitmap? = null
-                    var capturedBitmap: Bitmap? = null
+                    var rawArgbBitmap: Bitmap? = null
+                    var reducedBitmap: Bitmap? = null
+                    var scaledSource: Bitmap? = null
                     var redactedBitmap: Bitmap? = null
-                    var recognizer: com.google.mlkit.vision.text.TextRecognizer? = null
+                    var recognizer: TextRecognizer? = null
 
                     try {
                         val colorSpace = screenshot.colorSpace
@@ -83,7 +98,7 @@ class ScreenRedactorAccessibilityService : AccessibilityService() {
                             } else {
                                 Bitmap.wrapHardwareBuffer(
                                     screenshot.hardwareBuffer,
-                                    android.graphics.ColorSpace.get(android.graphics.ColorSpace.Named.SRGB)
+                                    ColorSpace.get(ColorSpace.Named.SRGB)
                                 )
                             }
                         } catch (_: Throwable) {
@@ -91,7 +106,7 @@ class ScreenRedactorAccessibilityService : AccessibilityService() {
                         }
 
                         if (hwBitmap != null) {
-                            capturedBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, true)
+                            rawArgbBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, true)
                         }
                     } catch (t: Throwable) {
                         showToast("Screenshot read failed: ${t.localizedMessage ?: t.javaClass.simpleName}")
@@ -106,8 +121,8 @@ class ScreenRedactorAccessibilityService : AccessibilityService() {
                         }
                     }
 
-                    val source = capturedBitmap
-                    if (source == null) {
+                    val decoded = rawArgbBitmap
+                    if (decoded == null) {
                         showToast("Could not decode screenshot")
                         return
                     }
@@ -120,11 +135,18 @@ class ScreenRedactorAccessibilityService : AccessibilityService() {
                             return
                         }
 
+                        reducedBitmap = reduceBitmapByPercentage(decoded, saved.screenshotReductionPercent)
+                        val candidateForMaxDim = reducedBitmap ?: decoded
+                        scaledSource = scaleBitmapToMaxDimension(candidateForMaxDim, saved.maxDimension)
+                        val source = scaledSource ?: candidateForMaxDim
+
                         recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
                         val (resultBmp, wordsCount) = redactBitmapSync(
                             recognizer = recognizer,
                             source = source,
-                            filters = activeFilters
+                            filters = activeFilters,
+                            boundingBoxScale = saved.boundingBoxScale,
+                            scanFiveAngles = saved.scanFiveAngles
                         )
                         redactedBitmap = resultBmp
 
@@ -133,6 +155,7 @@ class ScreenRedactorAccessibilityService : AccessibilityService() {
                             saveImageToPictures(applicationContext, filename) { out ->
                                 redactedBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
                             }
+                            appendRedactedHistoryNames(applicationContext, listOf(filename))
                         } catch (_: Throwable) {
                             // Still display result even if gallery save fails
                         }
@@ -169,8 +192,14 @@ class ScreenRedactorAccessibilityService : AccessibilityService() {
                             recognizer?.close()
                         } catch (_: Throwable) {
                         }
-                        if (!source.isRecycled) {
-                            source.recycle()
+                        if (scaledSource != null && scaledSource !== reducedBitmap && scaledSource !== decoded && !scaledSource.isRecycled) {
+                            scaledSource.recycle()
+                        }
+                        if (reducedBitmap != null && reducedBitmap !== decoded && !reducedBitmap.isRecycled) {
+                            reducedBitmap.recycle()
+                        }
+                        if (!decoded.isRecycled) {
+                            decoded.recycle()
                         }
                         if (redactedBitmap != null && !redactedBitmap.isRecycled) {
                             redactedBitmap.recycle()
