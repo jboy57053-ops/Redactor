@@ -19,7 +19,6 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.ParcelFileDescriptor
-import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -74,6 +73,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
@@ -86,6 +86,7 @@ import kotlinx.coroutines.withContext
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.OutputStream
 import java.util.zip.ZipInputStream
 import kotlin.math.PI
@@ -95,7 +96,6 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 const val EXTRA_FROM_SCREENSHOT_REDACTOR = "extra_from_screenshot_redactor"
-private const val DOUBLE_TAP_WINDOW_MS = 400L
 private const val MAX_HISTORY_ITEMS = 100
 
 private const val PREFS_NAME = "text_redactor_prefs"
@@ -229,24 +229,12 @@ private enum class SelectionSource {
 
 class MainActivity : ComponentActivity() {
     private var screenshotTick by mutableIntStateOf(0)
-    private var lastAccessibilityTapMs = 0L
-
-    private fun handleIncomingIntent(intent: Intent?) {
-        if (intent?.getBooleanExtra(EXTRA_FROM_SCREENSHOT_REDACTOR, false) == true) {
-            val now = SystemClock.elapsedRealtime()
-            val delta = now - lastAccessibilityTapMs
-            if (lastAccessibilityTapMs > 0L && delta in 1L..DOUBLE_TAP_WINDOW_MS) {
-                lastAccessibilityTapMs = 0L
-                screenshotTick++
-            } else {
-                lastAccessibilityTapMs = now
-            }
-        }
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        handleIncomingIntent(intent)
+        if (intent?.getBooleanExtra(EXTRA_FROM_SCREENSHOT_REDACTOR, false) == true) {
+            screenshotTick++
+        }
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 Surface(
@@ -262,7 +250,9 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handleIncomingIntent(intent)
+        if (intent.getBooleanExtra(EXTRA_FROM_SCREENSHOT_REDACTOR, false)) {
+            screenshotTick++
+        }
     }
 }
 
@@ -398,6 +388,14 @@ private fun resolveDisplayFileName(context: Context, uri: Uri, fallbackPrefix: S
     }
     val tail = uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':')
     return if (!tail.isNullOrBlank()) tail else "$fallbackPrefix.bin"
+}
+
+private fun createTempCameraCaptureUri(context: Context): Pair<File, Uri> {
+    val dir = File(context.cacheDir, "camera_captures").apply { mkdirs() }
+    val file = File(dir, "CameraCapture_${System.currentTimeMillis()}.jpg")
+    val authority = "${context.packageName}.fileprovider"
+    val uri = FileProvider.getUriForFile(context, authority, file)
+    return Pair(file, uri)
 }
 
 @Composable
@@ -1019,6 +1017,8 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
     var screenshotReductionPercent by remember { mutableIntStateOf(initial.screenshotReductionPercent) }
     var historyFileNames by remember { mutableStateOf(initial.historyFileNames) }
     var pendingDeleteUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
+    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
 
     var letters1 by remember { mutableStateOf(initial.f1.letters) }
     var ends1 by remember { mutableStateOf(initial.f1.endsWith) }
@@ -1041,6 +1041,35 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
     var totalPhotosCount by remember { mutableStateOf(0) }
     var showProgressUi by remember { mutableStateOf(false) }
     var summaryResultText by remember { mutableStateOf("") }
+
+    fun collectCurrentFilters(): List<FilterConfig> {
+        return buildList {
+            if (letters1.isNotBlank() && (ends1 || starts1 || contains1)) {
+                add(
+                    FilterConfig(
+                        letters = letters1.trim().lowercase(),
+                        endsWith = ends1,
+                        startsWith = starts1,
+                        contains = contains1,
+                        mode = mode1,
+                        colorName = color1
+                    )
+                )
+            }
+            if (letters2.isNotBlank() && (ends2 || starts2 || contains2)) {
+                add(
+                    FilterConfig(
+                        letters = letters2.trim().lowercase(),
+                        endsWith = ends2,
+                        startsWith = starts2,
+                        contains = contains2,
+                        mode = mode2,
+                        colorName = color2
+                    )
+                )
+            }
+        }
+    }
 
     LaunchedEffect(isDrawerOpen) {
         if (!isDrawerOpen) {
@@ -1114,6 +1143,92 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                 currentIndex = 0
             }
             Toast.makeText(context, "Original images deleted", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val takeCameraPhotoLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        val captureUri = pendingCameraUri
+        val captureFile = pendingCameraFile
+        pendingCameraUri = null
+        pendingCameraFile = null
+
+        if (!success || captureUri == null) {
+            captureFile?.delete()
+            return@rememberLauncherForActivityResult
+        }
+
+        val activeFilters = collectCurrentFilters()
+        if (activeFilters.isEmpty()) {
+            captureFile?.delete()
+            Toast.makeText(context, "Set at least one target filter first", Toast.LENGTH_SHORT).show()
+            return@rememberLauncherForActivityResult
+        }
+
+        val targetMaxDim = maxDimension
+        val shouldScanFiveAngles = scanFiveAngles
+        val activeBoxScale = boundingBoxScale
+
+        isProcessing = true
+        showProgressUi = true
+        summaryResultText = ""
+        progressFraction = 0f
+        progressPercent = 0
+        photosProcessedCount = 0
+        totalPhotosCount = 1
+
+        scope.launch(Dispatchers.IO) {
+            var bmp: Bitmap? = null
+            var processed: Bitmap? = null
+            val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+            try {
+                bmp = loadSafeScaledBitmap(context, captureUri, maxDimension = targetMaxDim)
+                val (redactedResult, wordsCount) = redactBitmapSync(
+                    recognizer = recognizer,
+                    source = bmp,
+                    filters = activeFilters,
+                    boundingBoxScale = activeBoxScale,
+                    scanFiveAngles = shouldScanFiveAngles
+                )
+                processed = redactedResult
+
+                val filename = "Redacted_Camera_${System.currentTimeMillis()}.png"
+                saveImageToPictures(context, filename) { out ->
+                    processed.compress(Bitmap.CompressFormat.PNG, 100, out)
+                }
+
+                val updatedHistory = appendRedactedHistoryNames(context, listOf(filename))
+                val nextPreview = scaleBitmapToMaxDimension(processed, targetMaxDim)
+
+                withContext(Dispatchers.Main) {
+                    PptxSlideCache.clear()
+                    selectionSource = SelectionSource.NONE
+                    selectedUris = emptyList()
+                    selectedDocUri = null
+                    selectedDocFileName = null
+                    docPageCount = 0
+                    currentIndex = 0
+                    historyFileNames = updatedHistory
+                    previewBitmap = replacePreviewBitmap(previewBitmap, nextPreview)
+                    photosProcessedCount = 1
+                    progressFraction = 1f
+                    progressPercent = 100
+                    summaryResultText = "$wordsCount Words have been filtered"
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, "Camera redaction failed: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
+                }
+            } finally {
+                processed?.let { if (!it.isRecycled) it.recycle() }
+                bmp?.let { if (!it.isRecycled) it.recycle() }
+                recognizer.close()
+                captureFile?.delete()
+                withContext(Dispatchers.Main) {
+                    isProcessing = false
+                }
+            }
         }
     }
 
@@ -1299,6 +1414,28 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                 Text("Select PDF / PPTX")
             }
 
+            OutlinedButton(
+                onClick = {
+                    try {
+                        val (file, uri) = createTempCameraCaptureUri(context)
+                        pendingCameraFile = file
+                        pendingCameraUri = uri
+                        takeCameraPhotoLauncher.launch(uri)
+                    } catch (e: Exception) {
+                        Toast.makeText(
+                            context,
+                            "Unable to open camera: ${e.localizedMessage}",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                },
+                enabled = !isProcessing,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text("Capture & Redact Photo")
+            }
+
             if (showProgressUi) {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
@@ -1421,34 +1558,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
             Button(
                 onClick = {
                     if (totalSelectedItems == 0) return@Button
-
-                    val activeFilters = buildList {
-                        if (letters1.isNotBlank() && (ends1 || starts1 || contains1)) {
-                            add(
-                                FilterConfig(
-                                    letters = letters1.trim().lowercase(),
-                                    endsWith = ends1,
-                                    startsWith = starts1,
-                                    contains = contains1,
-                                    mode = mode1,
-                                    colorName = color1
-                                )
-                            )
-                        }
-                        if (letters2.isNotBlank() && (ends2 || starts2 || contains2)) {
-                            add(
-                                FilterConfig(
-                                    letters = letters2.trim().lowercase(),
-                                    endsWith = ends2,
-                                    startsWith = starts2,
-                                    contains = contains2,
-                                    mode = mode2,
-                                    colorName = color2
-                                )
-                            )
-                        }
-                    }
-
+                    val activeFilters = collectCurrentFilters()
                     if (activeFilters.isEmpty()) return@Button
 
                     val sourceSnapshot = selectionSource
