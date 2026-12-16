@@ -1183,23 +1183,24 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
             var processed: Bitmap? = null
             val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
             try {
-                bmp = loadSafeScaledBitmap(context, captureUri, maxDimension = targetMaxDim)
-                val (redactedResult, wordsCount) = redactBitmapSync(
+                val sourceBmp = loadSafeScaledBitmap(context, captureUri, maxDimension = targetMaxDim)
+                bmp = sourceBmp
+                val (redactedBmp, wordsCount) = redactBitmapSync(
                     recognizer = recognizer,
-                    source = bmp,
+                    source = sourceBmp,
                     filters = activeFilters,
                     boundingBoxScale = activeBoxScale,
                     scanFiveAngles = shouldScanFiveAngles
                 )
-                processed = redactedResult
+                processed = redactedBmp
 
                 val filename = "Redacted_Camera_${System.currentTimeMillis()}.png"
                 saveImageToPictures(context, filename) { out ->
-                    processed.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    redactedBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
                 }
 
                 val updatedHistory = appendRedactedHistoryNames(context, listOf(filename))
-                val nextPreview = scaleBitmapToMaxDimension(processed, targetMaxDim)
+                val nextPreview = scaleBitmapToMaxDimension(redactedBmp, targetMaxDim)
 
                 withContext(Dispatchers.Main) {
                     PptxSlideCache.clear()
@@ -1592,7 +1593,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                                 var bmp: Bitmap? = null
                                 var processed: Bitmap? = null
                                 try {
-                                    bmp = when (sourceSnapshot) {
+                                    val sourceBmp = when (sourceSnapshot) {
                                         SelectionSource.IMAGES ->
                                             loadSafeScaledBitmap(context, urisSnapshot[index], maxDimension = targetMaxDim)
                                         SelectionSource.DOCUMENT ->
@@ -1601,22 +1602,23 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                                             }
                                         SelectionSource.NONE -> null
                                     }
+                                    bmp = sourceBmp
 
-                                    if (bmp != null) {
-                                        val (redactedResult, wordsInItem) =
+                                    if (sourceBmp != null) {
+                                        val (redactedBmp, wordsInItem) =
                                             redactBitmapSync(
                                                 recognizer = recognizer,
-                                                source = bmp,
+                                                source = sourceBmp,
                                                 filters = activeFilters,
                                                 boundingBoxScale = activeBoxScale,
                                                 scanFiveAngles = shouldScanFiveAngles
                                             )
-                                        processed = redactedResult
+                                        processed = redactedBmp
                                         totalFilteredWords += wordsInItem
 
                                         val filename = "Redacted_${System.currentTimeMillis()}_${index + 1}.png"
                                         saveImageToPictures(context, filename) { out ->
-                                            processed.compress(Bitmap.CompressFormat.PNG, 100, out)
+                                            redactedBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
                                         }
                                         recordedNames.add(filename)
 
@@ -1630,7 +1632,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                                         }
 
                                         if (index == total - 1) {
-                                            val smallPreview = scaleBitmapToMaxDimension(processed, targetMaxDim)
+                                            val smallPreview = scaleBitmapToMaxDimension(redactedBmp, targetMaxDim)
                                             withContext(Dispatchers.Main) {
                                                 currentIndex = index
                                                 previewBitmap = replacePreviewBitmap(previewBitmap, smallPreview)
