@@ -2,7 +2,6 @@ package com.example.textredactor
 
 import android.accessibilityservice.AccessibilityButtonController
 import android.accessibilityservice.AccessibilityService
-import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.ColorSpace
 import android.os.Build
@@ -50,13 +49,19 @@ class ScreenRedactorAccessibilityService : AccessibilityService() {
             val callback = object : AccessibilityButtonController.AccessibilityButtonCallback() {
                 override fun onClicked(controller: AccessibilityButtonController) {
                     try {
-                        val now = SystemClock.elapsedRealtime()
-                        val delta = now - lastTapElapsedMs
-                        if (lastTapElapsedMs > 0L && delta in 1L..DOUBLE_TAP_WINDOW_MS) {
+                        val saved = loadSavedPrefs(applicationContext)
+                        if (saved.accessibilityTriggerMode == ACCESSIBILITY_TRIGGER_SINGLE_TAP) {
                             lastTapElapsedMs = 0L
                             triggerScreenRedaction(Display.DEFAULT_DISPLAY)
                         } else {
-                            lastTapElapsedMs = now
+                            val now = SystemClock.elapsedRealtime()
+                            val delta = now - lastTapElapsedMs
+                            if (lastTapElapsedMs > 0L && delta in 1L..DOUBLE_TAP_WINDOW_MS) {
+                                lastTapElapsedMs = 0L
+                                triggerScreenRedaction(Display.DEFAULT_DISPLAY)
+                            } else {
+                                lastTapElapsedMs = now
+                            }
                         }
                     } catch (t: Throwable) {
                         showToast("Screen redaction failed: ${t.localizedMessage ?: t.javaClass.simpleName}")
@@ -157,34 +162,10 @@ class ScreenRedactorAccessibilityService : AccessibilityService() {
                             }
                             appendRedactedHistoryNames(applicationContext, listOf(filename))
                         } catch (_: Throwable) {
-                            // Still display result even if gallery save fails
+                            // Still show completion toast even if gallery save fails
                         }
 
-                        val previewCopy = redactedBitmap.copy(Bitmap.Config.ARGB_8888, false)
-                        val previous = LatestScreenCapture.latestResult.getAndSet(
-                            ScreenRedactionResult(
-                                bitmap = previewCopy,
-                                filteredWordsCount = wordsCount,
-                                timestampMs = System.currentTimeMillis()
-                            )
-                        )
-                        previous?.bitmap?.let {
-                            if (!it.isRecycled) it.recycle()
-                        }
-
-                        val launchIntent = Intent(applicationContext, MainActivity::class.java).apply {
-                            addFlags(
-                                Intent.FLAG_ACTIVITY_NEW_TASK or
-                                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                                    Intent.FLAG_ACTIVITY_CLEAR_TOP
-                            )
-                            putExtra(EXTRA_FROM_SCREENSHOT_REDACTOR, true)
-                        }
-                        try {
-                            startActivity(launchIntent)
-                        } catch (t: Throwable) {
-                            showToast("Could not open Redactor: ${t.localizedMessage ?: t.javaClass.simpleName}")
-                        }
+                        showToast("[$wordsCount] Words have been filtered check your gallary")
                     } catch (t: Throwable) {
                         showToast("Redaction error: ${t.localizedMessage ?: t.javaClass.simpleName}")
                     } finally {
