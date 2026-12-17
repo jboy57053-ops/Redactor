@@ -446,7 +446,7 @@ private fun createTempCameraCaptureFile(context: Context, shotIndex: Int): File 
 private fun CustomCameraCaptureScreen(
     stagedCount: Int,
     lastPreviewBitmap: Bitmap?,
-    onCapturePhoto: (File, (Uri) -> Unit, (String) -> Unit) -> Unit,
+    onCapturePhoto: (File, Uri) -> Unit,
     onConfirmOk: () -> Unit,
     onCancelAll: () -> Unit
 ) {
