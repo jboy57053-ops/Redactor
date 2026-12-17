@@ -1,13 +1,17 @@
 package com.example.textredactor
 
+import android.Manifest
 import android.app.Activity
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.graphics.Paint
@@ -30,6 +34,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageCapture
+import androidx.camera.core.ImageCaptureException
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -73,7 +83,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.FileProvider
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
@@ -123,6 +135,7 @@ private const val KEY_SCAN_FIVE_ANGLES = "scan_five_angles"
 private const val KEY_BOUNDING_BOX_SCALE = "bounding_box_scale"
 private const val KEY_SCREENSHOT_REDUCTION_PERCENT = "screenshot_reduction_percent"
 private const val KEY_ACCESSIBILITY_TRIGGER_MODE = "accessibility_trigger_mode"
+private const val KEY_SEPARATE_THREE_ROLE_COUNT = "separate_three_role_count"
 private const val KEY_REDACTION_HISTORY = "redaction_history"
 
 const val MODE_SAL = "Sal Mode"
@@ -140,6 +153,15 @@ private data class StagedCameraShot(
     val file: File,
     val uri: Uri
 )
+
+data class RedactionBreakdown(
+    val startsWithCount: Int,
+    val endsWithCount: Int,
+    val containsCount: Int
+) {
+    val totalCount: Int
+        get() = startsWithCount + endsWithCount + containsCount
+}
 
 private object PptxSlideCache {
     @Volatile
@@ -216,6 +238,7 @@ data class SavedSettings(
     val boundingBoxScale: Float = 2f,
     val screenshotReductionPercent: Int = 0,
     val accessibilityTriggerMode: String = ACCESSIBILITY_TRIGGER_DOUBLE_TAP,
+    val separateThreeRoleCount: Boolean = false,
     val historyFileNames: List<String> = emptyList()
 )
 
@@ -332,6 +355,7 @@ fun loadSavedPrefs(context: Context): SavedSettings {
         ACCESSIBILITY_TRIGGER_DOUBLE_TAP
     }
 
+    val separateRoleCount = prefs.getBoolean(KEY_SEPARATE_THREE_ROLE_COUNT, false)
     val history = decodeHistory(prefs.getString(KEY_REDACTION_HISTORY, ""))
 
     return SavedSettings(
@@ -344,6 +368,7 @@ fun loadSavedPrefs(context: Context): SavedSettings {
         boundingBoxScale = validScale,
         screenshotReductionPercent = validReduction,
         accessibilityTriggerMode = validTrigger,
+        separateThreeRoleCount = separateRoleCount,
         historyFileNames = history
     )
 }
@@ -359,6 +384,7 @@ private fun savePrefs(
     boundingBoxScale: Float,
     screenshotReductionPercent: Int,
     accessibilityTriggerMode: String,
+    separateThreeRoleCount: Boolean,
     historyFileNames: List<String>
 ) {
     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -382,6 +408,7 @@ private fun savePrefs(
         .putFloat(KEY_BOUNDING_BOX_SCALE, boundingBoxScale)
         .putInt(KEY_SCREENSHOT_REDUCTION_PERCENT, screenshotReductionPercent)
         .putString(KEY_ACCESSIBILITY_TRIGGER_MODE, accessibilityTriggerMode)
+        .putBoolean(KEY_SEPARATE_THREE_ROLE_COUNT, separateThreeRoleCount)
         .putString(KEY_REDACTION_HISTORY, encodeHistory(historyFileNames))
         .apply()
 }
@@ -410,12 +437,195 @@ private fun resolveDisplayFileName(context: Context, uri: Uri, fallbackPrefix: S
     return if (!tail.isNullOrBlank()) tail else "$fallbackPrefix.bin"
 }
 
-private fun createTempCameraCaptureUri(context: Context, shotIndex: Int): Pair<File, Uri> {
+private fun createTempCameraCaptureFile(context: Context, shotIndex: Int): File {
     val dir = File(context.cacheDir, "camera_captures").apply { mkdirs() }
-    val file = File(dir, "CameraCapture_${System.currentTimeMillis()}_$shotIndex.jpg")
-    val authority = "${context.packageName}.fileprovider"
-    val uri = FileProvider.getUriForFile(context, authority, file)
-    return Pair(file, uri)
+    return File(dir, "CameraCapture_${System.currentTimeMillis()}_$shotIndex.jpg")
+}
+
+@Composable
+private fun CustomCameraCaptureScreen(
+    stagedCount: Int,
+    lastPreviewBitmap: Bitmap?,
+    onCapturePhoto: (File, (Uri) -> Unit, (String) -> Unit) -> Unit,
+    onConfirmOk: () -> Unit,
+    onCancelAll: () -> Unit
+) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val previewView = remember { PreviewView(context) }
+    val imageCapture = remember {
+        ImageCapture.Builder()
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .build()
+    }
+    var isCapturing by remember { mutableStateOf(false) }
+
+    DisposableEffect(lifecycleOwner) {
+        val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
+        val mainExecutor = ContextCompat.getMainExecutor(context)
+        var boundProvider: ProcessCameraProvider? = null
+
+        val listener = Runnable {
+            try {
+                val provider = cameraProviderFuture.get()
+                boundProvider = provider
+                val preview = Preview.Builder().build().also {
+                    it.surfaceProvider = previewView.surfaceProvider
+                }
+                provider.unbindAll()
+                provider.bindToLifecycle(
+                    lifecycleOwner,
+                    CameraSelector.DEFAULT_BACK_CAMERA,
+                    preview,
+                    imageCapture
+                )
+            } catch (e: Exception) {
+                Toast.makeText(
+                    context,
+                    "Camera preview failed: ${e.localizedMessage ?: e.javaClass.simpleName}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+
+        cameraProviderFuture.addListener(listener, mainExecutor)
+        onDispose {
+            try {
+                boundProvider?.unbindAll()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(androidx.compose.ui.graphics.Color.Black)
+    ) {
+        AndroidView(
+            factory = { previewView },
+            modifier = Modifier.fillMaxSize()
+        )
+
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .padding(16.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Button(
+                onClick = {
+                    if (!isCapturing) onCancelAll()
+                },
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = androidx.compose.ui.graphics.Color(0xFFD32F2F),
+                    contentColor = androidx.compose.ui.graphics.Color.White
+                ),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text("Cancel", fontWeight = FontWeight.SemiBold)
+            }
+
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = androidx.compose.ui.graphics.Color(0xCC12151C),
+                border = BorderStroke(1.dp, androidx.compose.ui.graphics.Color(0xFF4A5568))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(androidx.compose.ui.graphics.Color(0xFF1F2430)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (lastPreviewBitmap != null && !lastPreviewBitmap.isRecycled) {
+                            Image(
+                                bitmap = lastPreviewBitmap.asImageBitmap(),
+                                contentDescription = "Last capture preview",
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Crop
+                            )
+                        }
+                    }
+                    Text(
+                        text = "Pics: $stagedCount",
+                        color = androidx.compose.ui.graphics.Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp, vertical = 28.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Button(
+                onClick = {
+                    if (!isCapturing && stagedCount > 0) {
+                        onConfirmOk()
+                    }
+                },
+                enabled = !isCapturing && stagedCount > 0,
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text("OK", fontWeight = FontWeight.Bold)
+            }
+
+            Button(
+                onClick = {
+                    if (isCapturing) return@Button
+                    isCapturing = true
+                    val outFile = createTempCameraCaptureFile(context, stagedCount + 1)
+                    val outputOptions = ImageCapture.OutputFileOptions.Builder(outFile).build()
+                    imageCapture.takePicture(
+                        outputOptions,
+                        ContextCompat.getMainExecutor(context),
+                        object : ImageCapture.OnImageSavedCallback {
+                            override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                                isCapturing = false
+                                val savedUri = outputFileResults.savedUri ?: Uri.fromFile(outFile)
+                                onCapturePhoto(outFile, savedUri)
+                            }
+
+                            override fun onError(exception: ImageCaptureException) {
+                                isCapturing = false
+                                outFile.delete()
+                                Toast.makeText(
+                                    context,
+                                    "Capture failed: ${exception.localizedMessage ?: exception.message}",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    )
+                },
+                enabled = !isCapturing,
+                modifier = Modifier.size(72.dp),
+                shape = RoundedCornerShape(50),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = androidx.compose.ui.graphics.Color.White,
+                    contentColor = androidx.compose.ui.graphics.Color.Black
+                )
+            ) {
+                Text(if (isCapturing) "..." else "Snap", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+
+            Spacer(modifier = Modifier.width(64.dp))
+        }
+    }
 }
 
 @Composable
@@ -1012,6 +1222,27 @@ fun reduceBitmapByPercentage(source: Bitmap, reductionPercent: Int): Bitmap {
     return Bitmap.createScaledBitmap(source, targetW, targetH, true)
 }
 
+private fun createOcrEnhancedBitmap(source: Bitmap): Bitmap {
+    val boosted = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(boosted)
+    val contrast = 1.45f
+    val translate = -0.22f * 255f
+    val matrix = ColorMatrix(
+        floatArrayOf(
+            contrast, 0f, 0f, 0f, translate,
+            0f, contrast, 0f, 0f, translate,
+            0f, 0f, contrast, 0f, translate,
+            0f, 0f, 0f, 1f, 0f
+        )
+    )
+    val paint = Paint().apply {
+        colorFilter = ColorMatrixColorFilter(matrix)
+        isAntiAlias = true
+    }
+    canvas.drawBitmap(source, 0f, 0f, paint)
+    return boosted
+}
+
 private fun replacePreviewBitmap(current: Bitmap?, next: Bitmap?): Bitmap? {
     if (current != null && current !== next && !current.isRecycled) {
         current.recycle()
@@ -1081,6 +1312,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
     var selectionSource by remember { mutableStateOf(SelectionSource.NONE) }
     var selectedUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var stagedCameraShots by remember { mutableStateOf<List<StagedCameraShot>>(emptyList()) }
+    var isCameraUiOpen by remember { mutableStateOf(false) }
     var selectedDocUri by remember { mutableStateOf<Uri?>(null) }
     var selectedDocFileName by remember { mutableStateOf<String?>(null) }
     var docPageCount by remember { mutableStateOf(0) }
@@ -1099,10 +1331,9 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
     var boundingBoxScale by remember { mutableFloatStateOf(initial.boundingBoxScale) }
     var screenshotReductionPercent by remember { mutableIntStateOf(initial.screenshotReductionPercent) }
     var accessibilityTriggerMode by remember { mutableStateOf(initial.accessibilityTriggerMode) }
+    var separateThreeRoleCount by remember { mutableStateOf(initial.separateThreeRoleCount) }
     var historyFileNames by remember { mutableStateOf(initial.historyFileNames) }
     var pendingDeleteUris by remember { mutableStateOf<List<Uri>>(emptyList()) }
-    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
-    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
 
     var letters1 by remember { mutableStateOf(initial.f1.letters) }
     var ends1 by remember { mutableStateOf(initial.f1.endsWith) }
@@ -1242,42 +1473,17 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         }
     }
 
-    val takeCameraPhotoLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.TakePicture()
-    ) { success ->
-        val captureUri = pendingCameraUri
-        val captureFile = pendingCameraFile
-        pendingCameraUri = null
-        pendingCameraFile = null
-
-        if (!success || captureUri == null || captureFile == null) {
-            captureFile?.delete()
-            return@rememberLauncherForActivityResult
-        }
-
-        val nextQueue = if (selectionSource == SelectionSource.CAMERA_QUEUE) {
-            stagedCameraShots + StagedCameraShot(file = captureFile, uri = captureUri)
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            isCameraUiOpen = true
         } else {
-            clearStagedCameraShots()
-            listOf(StagedCameraShot(file = captureFile, uri = captureUri))
-        }
-
-        val targetMaxDim = maxDimension
-        scope.launch(Dispatchers.IO) {
-            val nextPreview = loadSafeScaledBitmap(context, captureUri, maxDimension = targetMaxDim)
-            withContext(Dispatchers.Main) {
-                PptxSlideCache.clear()
-                selectionSource = SelectionSource.CAMERA_QUEUE
-                stagedCameraShots = nextQueue
-                selectedUris = emptyList()
-                selectedDocUri = null
-                selectedDocFileName = null
-                docPageCount = 0
-                currentIndex = nextQueue.lastIndex
-                summaryResultText = ""
-                showProgressUi = false
-                previewBitmap = replacePreviewBitmap(previewBitmap, nextPreview)
-            }
+            Toast.makeText(
+                context,
+                "Camera permission is required to open the camera UI",
+                Toast.LENGTH_SHORT
+            ).show()
         }
     }
 
@@ -1308,6 +1514,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         boxScale: Float = boundingBoxScale,
         screenshotReduction: Int = screenshotReductionPercent,
         triggerMode: String = accessibilityTriggerMode,
+        separateRoles: Boolean = separateThreeRoleCount,
         history: List<String> = historyFileNames
     ) {
         savePrefs(
@@ -1321,6 +1528,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
             boundingBoxScale = boxScale,
             screenshotReductionPercent = screenshotReduction,
             accessibilityTriggerMode = triggerMode,
+            separateThreeRoleCount = separateRoles,
             historyFileNames = history
         )
     }
@@ -1357,6 +1565,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         val shouldDeleteOriginals = autoDeleteOriginal && sourceSnapshot == SelectionSource.IMAGES
         val shouldScanFiveAngles = scanFiveAngles
         val activeBoxScale = boundingBoxScale
+        val shouldSeparateRoles = separateThreeRoleCount
 
         isProcessing = true
         showProgressUi = true
@@ -1367,7 +1576,9 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         totalPhotosCount = total
 
         scope.launch(Dispatchers.IO) {
-            var totalFilteredWords = 0
+            var totalStarts = 0
+            var totalEnds = 0
+            var totalContains = 0
             val directlyDeletedUris = mutableListOf<Uri>()
             val needsPermissionUris = mutableListOf<Uri>()
             val recordedNames = mutableListOf<String>()
@@ -1392,8 +1603,8 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                         bmp = sourceBmp
 
                         if (sourceBmp != null) {
-                            val (redactedBmp, wordsInItem) =
-                                redactBitmapSync(
+                            val (redactedBmp, breakdown) =
+                                redactBitmapWithBreakdown(
                                     recognizer = recognizer,
                                     source = sourceBmp,
                                     filters = activeFilters,
@@ -1401,7 +1612,9 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                                     scanFiveAngles = shouldScanFiveAngles
                                 )
                             processed = redactedBmp
-                            totalFilteredWords += wordsInItem
+                            totalStarts += breakdown.startsWithCount
+                            totalEnds += breakdown.endsWithCount
+                            totalContains += breakdown.containsCount
 
                             val prefix = if (sourceSnapshot == SelectionSource.CAMERA_QUEUE) {
                                 "Redacted_Camera"
@@ -1503,7 +1716,12 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                             }
                         }
                     }
-                    summaryResultText = "$totalFilteredWords Words have been filtered"
+                    val totalFilteredWords = totalStarts + totalEnds + totalContains
+                    summaryResultText = if (shouldSeparateRoles) {
+                        "Starts with = $totalStarts | Ends With = $totalEnds | Contains = $totalContains"
+                    } else {
+                        "$totalFilteredWords Words have been filtered"
+                    }
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -1516,6 +1734,46 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                 }
             }
         }
+    }
+
+    if (isCameraUiOpen) {
+        CustomCameraCaptureScreen(
+            stagedCount = stagedCameraShots.size,
+            lastPreviewBitmap = previewBitmap,
+            onCapturePhoto = { file, savedUri ->
+                val targetMaxDim = maxDimension
+                scope.launch(Dispatchers.IO) {
+                    val thumb = loadSafeScaledBitmap(context, savedUri, maxDimension = targetMaxDim)
+                    withContext(Dispatchers.Main) {
+                        PptxSlideCache.clear()
+                        selectedUris = emptyList()
+                        selectedDocUri = null
+                        selectedDocFileName = null
+                        docPageCount = 0
+                        selectionSource = SelectionSource.CAMERA_QUEUE
+                        stagedCameraShots = stagedCameraShots + StagedCameraShot(file = file, uri = savedUri)
+                        currentIndex = stagedCameraShots.lastIndex
+                        summaryResultText = ""
+                        showProgressUi = false
+                        previewBitmap = replacePreviewBitmap(previewBitmap, thumb)
+                    }
+                }
+            },
+            onConfirmOk = {
+                isCameraUiOpen = false
+                startRedactionBatch()
+            },
+            onCancelAll = {
+                isCameraUiOpen = false
+                clearStagedCameraShots()
+                if (selectionSource == SelectionSource.CAMERA_QUEUE) {
+                    selectionSource = SelectionSource.NONE
+                    currentIndex = 0
+                    previewBitmap = replacePreviewBitmap(previewBitmap, null)
+                }
+            }
+        )
+        return
     }
 
     if (activeColorDialogTarget != null) {
@@ -1650,22 +1908,14 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
 
             OutlinedButton(
                 onClick = {
-                    try {
-                        val nextShotNumber = if (selectionSource == SelectionSource.CAMERA_QUEUE) {
-                            stagedCameraShots.size + 1
-                        } else {
-                            1
-                        }
-                        val (file, uri) = createTempCameraCaptureUri(context, nextShotNumber)
-                        pendingCameraFile = file
-                        pendingCameraUri = uri
-                        takeCameraPhotoLauncher.launch(uri)
-                    } catch (e: Exception) {
-                        Toast.makeText(
-                            context,
-                            "Unable to open camera: ${e.localizedMessage}",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                    val granted = ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.CAMERA
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (granted) {
+                        isCameraUiOpen = true
+                    } else {
+                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                     }
                 },
                 enabled = !isProcessing,
@@ -1674,7 +1924,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
             ) {
                 Text(
                     if (selectionSource == SelectionSource.CAMERA_QUEUE && stagedCameraShots.isNotEmpty()) {
-                        "Capture Another Photo (${stagedCameraShots.size} queued)"
+                        "Open Camera (${stagedCameraShots.size} queued)"
                     } else {
                         "Capture Photo"
                     }
@@ -2199,6 +2449,30 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                                     persistCurrent(triggerMode = chosenMode)
                                 }
                             )
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        val next = !separateThreeRoleCount
+                                        separateThreeRoleCount = next
+                                        persistCurrent(separateRoles = next)
+                                    },
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = separateThreeRoleCount,
+                                    onCheckedChange = { checked ->
+                                        separateThreeRoleCount = checked
+                                        persistCurrent(separateRoles = checked)
+                                    }
+                                )
+                                Text(
+                                    text = "Separate The 3 Role Count",
+                                    color = androidx.compose.ui.graphics.Color.White,
+                                    fontSize = 14.sp
+                                )
+                            }
                         }
                     }
                 }
@@ -2437,34 +2711,52 @@ private fun estimateCharBox(elemBox: Rect?, index: Int, totalLength: Int): Rect?
 
 private fun expandSpanToAlphabetWord(entries: List<CharEntry>, span: IntRange): IntRange {
     var start = span.first
-    while (start > 0 && isEnglishAlphabet(entries[start - 1].ch)) {
+    while (start > 0 && (isEnglishAlphabet(entries[start - 1].ch) || entries[start - 1].ch.isWhitespace())) {
         start--
     }
+    while (start <= span.last && entries[start].ch.isWhitespace()) {
+        start++
+    }
     var end = span.last
-    while (end < entries.lastIndex && isEnglishAlphabet(entries[end + 1].ch)) {
+    while (end < entries.lastIndex && (isEnglishAlphabet(entries[end + 1].ch) || entries[end + 1].ch.isWhitespace())) {
         end++
+    }
+    while (end >= start && entries[end].ch.isWhitespace()) {
+        end--
     }
     return start..end
 }
 
 private fun findMatchedSpansInEntries(entries: List<CharEntry>, filter: FilterConfig): List<IntRange> {
-    val query = filter.letters.lowercase()
-    if (entries.isEmpty() || query.isEmpty() || entries.size < query.length) return emptyList()
+    val compactQuery = filter.letters.filter { !it.isWhitespace() }.lowercase()
+    if (entries.isEmpty() || compactQuery.isEmpty()) return emptyList()
 
-    val lineLower = buildString(entries.size) {
-        for (entry in entries) {
-            append(entry.lowerCh)
+    val compactIndices = mutableListOf<Int>()
+    val compactLower = StringBuilder()
+    for (i in entries.indices) {
+        val ch = entries[i].ch
+        if (!ch.isWhitespace()) {
+            compactIndices.add(i)
+            compactLower.append(entries[i].lowerCh)
         }
     }
+
+    val text = compactLower.toString()
+    if (text.length < compactQuery.length) return emptyList()
 
     val spans = mutableListOf<IntRange>()
 
     if (filter.contains) {
         var searchFrom = 0
-        while (searchFrom <= lineLower.length - query.length) {
-            val idx = lineLower.indexOf(query, searchFrom)
+        while (searchFrom <= text.length - compactQuery.length) {
+            val idx = text.indexOf(compactQuery, searchFrom)
             if (idx == -1) break
-            spans.add(idx until (idx + query.length))
+            val startEntry = compactIndices[idx]
+            val endEntry = compactIndices[idx + compactQuery.length - 1]
+            val span = startEntry..endEntry
+            if (spans.none { it == span }) {
+                spans.add(span)
+            }
             searchFrom = idx + 1
         }
         return spans
@@ -2472,12 +2764,14 @@ private fun findMatchedSpansInEntries(entries: List<CharEntry>, filter: FilterCo
 
     if (filter.startsWith) {
         var searchFrom = 0
-        while (searchFrom <= lineLower.length - query.length) {
-            val idx = lineLower.indexOf(query, searchFrom)
+        while (searchFrom <= text.length - compactQuery.length) {
+            val idx = text.indexOf(compactQuery, searchFrom)
             if (idx == -1) break
-            val prevChar = entries.getOrNull(idx - 1)?.ch
+            val prevChar = if (idx > 0) text[idx - 1] else null
             if (!isEnglishAlphabet(prevChar)) {
-                val span = idx until (idx + query.length)
+                val startEntry = compactIndices[idx]
+                val endEntry = compactIndices[idx + compactQuery.length - 1]
+                val span = startEntry..endEntry
                 if (spans.none { it == span }) {
                     spans.add(span)
                 }
@@ -2487,18 +2781,20 @@ private fun findMatchedSpansInEntries(entries: List<CharEntry>, filter: FilterCo
     }
 
     if (filter.endsWith) {
-        val lastChar = query.last()
+        val lastChar = compactQuery.last()
         var searchFrom = 0
-        while (searchFrom <= lineLower.length - query.length) {
-            val idx = lineLower.indexOf(query, searchFrom)
+        while (searchFrom <= text.length - compactQuery.length) {
+            val idx = text.indexOf(compactQuery, searchFrom)
             if (idx == -1) break
-            var runEnd = idx + query.length
-            while (runEnd < lineLower.length && lineLower[runEnd] == lastChar) {
+            var runEnd = idx + compactQuery.length
+            while (runEnd < text.length && text[runEnd] == lastChar) {
                 runEnd++
             }
-            val nextChar = entries.getOrNull(runEnd)?.ch
+            val nextChar = text.getOrNull(runEnd)
             if (!isEnglishAlphabet(nextChar)) {
-                val span = idx until runEnd
+                val startEntry = compactIndices[idx]
+                val endEntry = compactIndices[runEnd - 1]
+                val span = startEntry..endEntry
                 if (spans.none { it == span }) {
                     spans.add(span)
                 }
@@ -2596,10 +2892,12 @@ private fun collectMatchesForAngle(
     sourceHeight: Int,
     filters: List<FilterConfig>,
     boundingBoxScale: Float
-): Pair<List<ColoredRect>, Int> {
+): Pair<List<ColoredRect>, RedactionBreakdown> {
     val visionText = Tasks.await(recognizer.process(InputImage.fromBitmap(angleBitmap, 0)))
     val rects = mutableListOf<ColoredRect>()
-    var matchCount = 0
+    var startsCount = 0
+    var endsCount = 0
+    var containsCount = 0
 
     for (block in visionText.textBlocks) {
         for (line in block.lines) {
@@ -2627,23 +2925,34 @@ private fun collectMatchesForAngle(
                         scaleFactor = boundingBoxScale
                     )?.let { rect ->
                         rects.add(ColoredRect(rect = rect, colorInt = colorInt))
-                        matchCount++
+                        when {
+                            filter.contains -> containsCount++
+                            filter.startsWith -> startsCount++
+                            filter.endsWith -> endsCount++
+                        }
                     }
                 }
             }
         }
     }
 
-    return Pair(rects, matchCount)
+    return Pair(
+        rects,
+        RedactionBreakdown(
+            startsWithCount = startsCount,
+            endsWithCount = endsCount,
+            containsCount = containsCount
+        )
+    )
 }
 
-fun redactBitmapSync(
+fun redactBitmapWithBreakdown(
     recognizer: TextRecognizer,
     source: Bitmap,
     filters: List<FilterConfig>,
     boundingBoxScale: Float = 2f,
     scanFiveAngles: Boolean = false
-): Pair<Bitmap, Int> {
+): Pair<Bitmap, RedactionBreakdown> {
     val resultBitmap = source.copy(Bitmap.Config.ARGB_8888, true)
     val canvas = Canvas(resultBitmap)
     val paint = Paint().apply {
@@ -2653,43 +2962,57 @@ fun redactBitmapSync(
 
     val anglesToScan = if (scanFiveAngles) FIVE_SCAN_ANGLES else listOf(0f)
     val allRects = mutableListOf<ColoredRect>()
-    var totalMatches = 0
+    var totalStarts = 0
+    var totalEnds = 0
+    var totalContains = 0
 
-    for (angle in anglesToScan) {
-        if (angle == 0f) {
-            val identity = Matrix()
-            val (rects, count) = collectMatchesForAngle(
-                recognizer = recognizer,
-                angleBitmap = source,
-                inverseMatrix = identity,
-                sourceWidth = resultBitmap.width,
-                sourceHeight = resultBitmap.height,
-                filters = filters,
-                boundingBoxScale = boundingBoxScale
-            )
-            allRects.addAll(rects)
-            totalMatches += count
-        } else {
-            var rotatedBmp: Bitmap? = null
-            try {
-                val (rot, invMatrix) = rotateBitmapForScan(source, angle)
-                rotatedBmp = rot
-                val (rects, count) = collectMatchesForAngle(
+    var enhancedSource: Bitmap? = null
+    try {
+        enhancedSource = createOcrEnhancedBitmap(source)
+        for (angle in anglesToScan) {
+            if (angle == 0f) {
+                val identity = Matrix()
+                val (rects, breakdown) = collectMatchesForAngle(
                     recognizer = recognizer,
-                    angleBitmap = rotatedBmp,
-                    inverseMatrix = invMatrix,
+                    angleBitmap = enhancedSource,
+                    inverseMatrix = identity,
                     sourceWidth = resultBitmap.width,
                     sourceHeight = resultBitmap.height,
                     filters = filters,
                     boundingBoxScale = boundingBoxScale
                 )
                 allRects.addAll(rects)
-                totalMatches += count
-            } finally {
-                rotatedBmp?.let {
-                    if (!it.isRecycled) it.recycle()
+                totalStarts += breakdown.startsWithCount
+                totalEnds += breakdown.endsWithCount
+                totalContains += breakdown.containsCount
+            } else {
+                var rotatedBmp: Bitmap? = null
+                try {
+                    val (rot, invMatrix) = rotateBitmapForScan(enhancedSource, angle)
+                    rotatedBmp = rot
+                    val (rects, breakdown) = collectMatchesForAngle(
+                        recognizer = recognizer,
+                        angleBitmap = rotatedBmp,
+                        inverseMatrix = invMatrix,
+                        sourceWidth = resultBitmap.width,
+                        sourceHeight = resultBitmap.height,
+                        filters = filters,
+                        boundingBoxScale = boundingBoxScale
+                    )
+                    allRects.addAll(rects)
+                    totalStarts += breakdown.startsWithCount
+                    totalEnds += breakdown.endsWithCount
+                    totalContains += breakdown.containsCount
+                } finally {
+                    rotatedBmp?.let {
+                        if (!it.isRecycled) it.recycle()
+                    }
                 }
             }
+        }
+    } finally {
+        if (enhancedSource != null && !enhancedSource.isRecycled) {
+            enhancedSource.recycle()
         }
     }
 
@@ -2698,7 +3021,14 @@ fun redactBitmapSync(
         canvas.drawRect(item.rect, paint)
     }
 
-    return Pair(resultBitmap, totalMatches)
+    return Pair(
+        resultBitmap,
+        RedactionBreakdown(
+            startsWithCount = totalStarts,
+            endsWithCount = totalEnds,
+            containsCount = totalContains
+        )
+    )
 }
 
 private fun loadSafeScaledBitmap(context: Context, uri: Uri, maxDimension: Int): Bitmap {
