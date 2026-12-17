@@ -146,7 +146,7 @@ class ScreenRedactorAccessibilityService : AccessibilityService() {
                         val source = scaledSource ?: candidateForMaxDim
 
                         recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
-                        val (resultBmp, wordsCount) = redactBitmapSync(
+                        val (resultBmp, breakdown) = redactBitmapWithBreakdown(
                             recognizer = recognizer,
                             source = source,
                             filters = activeFilters,
@@ -162,10 +162,18 @@ class ScreenRedactorAccessibilityService : AccessibilityService() {
                             }
                             appendRedactedHistoryNames(applicationContext, listOf(filename))
                         } catch (_: Throwable) {
-                            // Still show completion toast even if gallery save fails
+                            // Still show toast even if saving fails
                         }
 
-                        showToast("[$wordsCount] Words have been filtered check your gallary")
+                        val message = if (saved.separateThreeRoleCount) {
+                            "Starts with = ${breakdown.startsWithCount}\n" +
+                                "Ends With = ${breakdown.endsWithCount}\n" +
+                                "Contains = ${breakdown.containsCount}\n" +
+                                "Words have been filtered separated on each role"
+                        } else {
+                            "[${breakdown.totalCount}] Words have been filtered check your gallary"
+                        }
+                        showToast(message)
                     } catch (t: Throwable) {
                         showToast("Redaction error: ${t.localizedMessage ?: t.javaClass.simpleName}")
                     } finally {
