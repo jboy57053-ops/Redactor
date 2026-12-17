@@ -219,6 +219,11 @@ private data class CharEntry(
     val box: Rect?
 )
 
+private data class IndexedChar(
+    val entryIndex: Int,
+    val lowerCh: Char
+)
+
 data class FilterConfig(
     val letters: String,
     val endsWith: Boolean,
@@ -1315,8 +1320,8 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
     var isCameraUiOpen by remember { mutableStateOf(false) }
     var selectedDocUri by remember { mutableStateOf<Uri?>(null) }
     var selectedDocFileName by remember { mutableStateOf<String?>(null) }
-    var docPageCount by remember { mutableStateOf(0) }
-    var currentIndex by remember { mutableStateOf(0) }
+    var docPageCount by remember { mutableIntStateOf(0) }
+    var currentIndex by remember { mutableIntStateOf(0) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
     var isDrawerOpen by remember { mutableStateOf(false) }
@@ -1351,9 +1356,9 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
 
     var isProcessing by remember { mutableStateOf(false) }
     var progressFraction by remember { mutableStateOf(0f) }
-    var progressPercent by remember { mutableStateOf(0) }
-    var photosProcessedCount by remember { mutableStateOf(0) }
-    var totalPhotosCount by remember { mutableStateOf(0) }
+    var progressPercent by remember { mutableIntStateOf(0) }
+    var photosProcessedCount by remember { mutableIntStateOf(0) }
+    var totalPhotosCount by remember { mutableIntStateOf(0) }
     var showProgressUi by remember { mutableStateOf(false) }
     var summaryResultText by remember { mutableStateOf("") }
 
@@ -2728,78 +2733,82 @@ private fun expandSpanToAlphabetWord(entries: List<CharEntry>, span: IntRange): 
 }
 
 private fun findMatchedSpansInEntries(entries: List<CharEntry>, filter: FilterConfig): List<IntRange> {
-    val compactQuery = filter.letters.filter { !it.isWhitespace() }.lowercase()
-    if (entries.isEmpty() || compactQuery.isEmpty()) return emptyList()
+    val query = filter.letters.trim().lowercase()
+    if (entries.isEmpty() || query.isEmpty()) return emptyList()
 
-    val compactIndices = mutableListOf<Int>()
-    val compactLower = StringBuilder()
+    val wordTokens = mutableListOf<List<IndexedChar>>()
+    val currentToken = mutableListOf<IndexedChar>()
+
     for (i in entries.indices) {
         val ch = entries[i].ch
-        if (!ch.isWhitespace()) {
-            compactIndices.add(i)
-            compactLower.append(entries[i].lowerCh)
+        if (ch.isWhitespace()) {
+            if (currentToken.isNotEmpty()) {
+                wordTokens.add(currentToken.toList())
+                currentToken.clear()
+            }
+        } else {
+            currentToken.add(IndexedChar(entryIndex = i, lowerCh = entries[i].lowerCh))
         }
     }
-
-    val text = compactLower.toString()
-    if (text.length < compactQuery.length) return emptyList()
+    if (currentToken.isNotEmpty()) {
+        wordTokens.add(currentToken.toList())
+    }
 
     val spans = mutableListOf<IntRange>()
 
-    if (filter.contains) {
-        var searchFrom = 0
-        while (searchFrom <= text.length - compactQuery.length) {
-            val idx = text.indexOf(compactQuery, searchFrom)
-            if (idx == -1) break
-            val startEntry = compactIndices[idx]
-            val endEntry = compactIndices[idx + compactQuery.length - 1]
-            val span = startEntry..endEntry
-            if (spans.none { it == span }) {
-                spans.add(span)
-            }
-            searchFrom = idx + 1
-        }
-        return spans
-    }
-
-    if (filter.startsWith) {
-        var searchFrom = 0
-        while (searchFrom <= text.length - compactQuery.length) {
-            val idx = text.indexOf(compactQuery, searchFrom)
-            if (idx == -1) break
-            val prevChar = if (idx > 0) text[idx - 1] else null
-            if (!isEnglishAlphabet(prevChar)) {
-                val startEntry = compactIndices[idx]
-                val endEntry = compactIndices[idx + compactQuery.length - 1]
-                val span = startEntry..endEntry
-                if (spans.none { it == span }) {
-                    spans.add(span)
-                }
-            }
-            searchFrom = idx + 1
+    fun addSpan(startEntryIdx: Int, endEntryIdx: Int) {
+        val span = startEntryIdx..endEntryIdx
+        if (spans.none { it == span }) {
+            spans.add(span)
         }
     }
 
-    if (filter.endsWith) {
-        val lastChar = compactQuery.last()
-        var searchFrom = 0
-        while (searchFrom <= text.length - compactQuery.length) {
-            val idx = text.indexOf(compactQuery, searchFrom)
-            if (idx == -1) break
-            var runEnd = idx + compactQuery.length
-            while (runEnd < text.length && text[runEnd] == lastChar) {
-                runEnd++
+    for (token in wordTokens) {
+        if (token.size < query.length) continue
+        val wordText = buildString(token.size) {
+            for (c in token) append(c.lowerCh)
+        }
+
+        if (filter.contains) {
+            var searchFrom = 0
+            while (searchFrom <= wordText.length - query.length) {
+                val idx = wordText.indexOf(query, searchFrom)
+                if (idx == -1) break
+                addSpan(token[idx].entryIndex, token[idx + query.length - 1].entryIndex)
+                searchFrom = idx + 1
             }
-            val nextChar = text.getOrNull(runEnd)
-            if (!isEnglishAlphabet(nextChar)) {
-                val startEntry = compactIndices[idx]
-                val endEntry = compactIndices[runEnd - 1]
-                val span = startEntry..endEntry
-                if (spans.none { it == span }) {
-                    spans.add(span)
+            continue
+        }
+
+        if (filter.startsWith) {
+            var searchFrom = 0
+            while (searchFrom <= wordText.length - query.length) {
+                val idx = wordText.indexOf(query, searchFrom)
+                if (idx == -1) break
+                val prevChar = if (idx > 0) wordText[idx - 1] else null
+                if (!isEnglishAlphabet(prevChar)) {
+                    addSpan(token[idx].entryIndex, token[idx + query.length - 1].entryIndex)
                 }
+                searchFrom = idx + 1
             }
-            searchFrom = idx + 1
+        }
+
+        if (filter.endsWith) {
+            val lastChar = query.last()
+            var searchFrom = 0
+            while (searchFrom <= wordText.length - query.length) {
+                val idx = wordText.indexOf(query, searchFrom)
+                if (idx == -1) break
+                var runEnd = idx + query.length
+                while (runEnd < wordText.length && wordText[runEnd] == lastChar) {
+                    runEnd++
+                }
+                val nextChar = wordText.getOrNull(runEnd)
+                if (!isEnglishAlphabet(nextChar)) {
+                    addSpan(token[idx].entryIndex, token[runEnd - 1].entryIndex)
+                }
+                searchFrom = idx + 1
+            }
         }
     }
 
