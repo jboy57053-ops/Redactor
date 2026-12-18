@@ -63,6 +63,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -83,14 +84,15 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
@@ -105,6 +107,7 @@ import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.OutputStream
 import java.util.zip.ZipInputStream
 import kotlin.math.PI
@@ -117,6 +120,7 @@ const val EXTRA_FROM_SCREENSHOT_REDACTOR = "extra_from_screenshot_redactor"
 const val ACCESSIBILITY_TRIGGER_DOUBLE_TAP = "double_tap"
 const val ACCESSIBILITY_TRIGGER_SINGLE_TAP = "single_tap"
 private const val MAX_HISTORY_ITEMS = 100
+private const val MAX_CUSTOM_ANGLES = 15
 
 private const val PREFS_NAME = "text_redactor_prefs"
 
@@ -138,6 +142,7 @@ private const val KEY_MAX_DIMENSION = "max_dimension"
 private const val KEY_PDF_IMAGE_RESOLUTION = "pdf_image_resolution"
 private const val KEY_AUTO_DELETE_ORIGINAL = "auto_delete_original"
 private const val KEY_SCAN_FIVE_ANGLES = "scan_five_angles"
+private const val KEY_SCAN_ANGLES_LIST = "scan_angles_list"
 private const val KEY_DONT_SAVE_IF_NO_REDACTION = "dont_save_if_no_redaction"
 private const val KEY_BOUNDING_BOX_SCALE = "bounding_box_scale"
 private const val KEY_SCREENSHOT_REDUCTION_PERCENT = "screenshot_reduction_percent"
@@ -154,7 +159,7 @@ private val PDF_RESOLUTION_PRESETS = listOf(450, 960, 2100, 2400, 3000, 3500)
 private val SCREENSHOT_REDUCTION_PERCENT_PRESETS = listOf(0, 10, 20, 25, 30, 40, 50, 60, 75)
 private val COLOR_OPTIONS = listOf("White", "Black", "Red", "Green", "Blue")
 private val BOUNDING_BOX_SCALE_STEPS = listOf(1f, 1.2f, 1.35f, 1.5f, 1.75f, 1.85f, 1.9f, 2f, 2.25f, 2.5f)
-private val FIVE_SCAN_ANGLES = listOf(0f, 45f, 90f, -45f, -90f)
+private val DEFAULT_SCAN_ANGLES = listOf(0, 45, 90, 315, 270)
 
 private data class StagedCameraShot(
     val file: File,
@@ -247,6 +252,7 @@ data class SavedSettings(
     val pdfImageResolution: Int,
     val autoDeleteOriginal: Boolean,
     val scanFiveAngles: Boolean = false,
+    val scanAngles: List<Int> = DEFAULT_SCAN_ANGLES,
     val dontSaveIfNoRedaction: Boolean = false,
     val boundingBoxScale: Float = 2f,
     val screenshotReductionPercent: Int = 0,
@@ -269,6 +275,7 @@ fun buildActiveFilters(saved: SavedSettings): List<FilterConfig> {
 private enum class SelectionSource {
     NONE,
     IMAGES,
+    FOLDER_IMAGES,
     DOCUMENT,
     CAMERA_QUEUE
 }
@@ -300,6 +307,19 @@ class MainActivity : ComponentActivity() {
             screenshotTick++
         }
     }
+}
+
+private fun encodeAngles(angles: List<Int>): String {
+    return angles.filter { it in 0..360 }.take(MAX_CUSTOM_ANGLES).joinToString(",")
+}
+
+private fun decodeAngles(raw: String?): List<Int> {
+    if (raw.isNullOrBlank()) return DEFAULT_SCAN_ANGLES
+    val parsed = raw.split(",")
+        .mapNotNull { it.trim().toIntOrNull() }
+        .filter { it in 0..360 }
+        .take(MAX_CUSTOM_ANGLES)
+    return if (parsed.isNotEmpty()) parsed else DEFAULT_SCAN_ANGLES
 }
 
 private fun encodeHistory(names: List<String>): String {
@@ -350,6 +370,7 @@ fun loadSavedPrefs(context: Context): SavedSettings {
 
     val autoDelete = prefs.getBoolean(KEY_AUTO_DELETE_ORIGINAL, false)
     val scanFiveAngles = prefs.getBoolean(KEY_SCAN_FIVE_ANGLES, false)
+    val scanAngles = decodeAngles(prefs.getString(KEY_SCAN_ANGLES_LIST, null))
     val dontSaveIfNoRedaction = prefs.getBoolean(KEY_DONT_SAVE_IF_NO_REDACTION, false)
 
     val rawScale = prefs.getFloat(KEY_BOUNDING_BOX_SCALE, 2f)
@@ -379,6 +400,7 @@ fun loadSavedPrefs(context: Context): SavedSettings {
         pdfImageResolution = validPdfRes,
         autoDeleteOriginal = autoDelete,
         scanFiveAngles = scanFiveAngles,
+        scanAngles = scanAngles,
         dontSaveIfNoRedaction = dontSaveIfNoRedaction,
         boundingBoxScale = validScale,
         screenshotReductionPercent = validReduction,
@@ -396,6 +418,7 @@ private fun savePrefs(
     pdfImageResolution: Int,
     autoDeleteOriginal: Boolean,
     scanFiveAngles: Boolean,
+    scanAngles: List<Int>,
     dontSaveIfNoRedaction: Boolean,
     boundingBoxScale: Float,
     screenshotReductionPercent: Int,
@@ -421,6 +444,7 @@ private fun savePrefs(
         .putInt(KEY_PDF_IMAGE_RESOLUTION, pdfImageResolution)
         .putBoolean(KEY_AUTO_DELETE_ORIGINAL, autoDeleteOriginal)
         .putBoolean(KEY_SCAN_FIVE_ANGLES, scanFiveAngles)
+        .putString(KEY_SCAN_ANGLES_LIST, encodeAngles(scanAngles))
         .putBoolean(KEY_DONT_SAVE_IF_NO_REDACTION, dontSaveIfNoRedaction)
         .putFloat(KEY_BOUNDING_BOX_SCALE, boundingBoxScale)
         .putInt(KEY_SCREENSHOT_REDUCTION_PERCENT, screenshotReductionPercent)
@@ -519,6 +543,45 @@ private fun createTempCameraCaptureFile(context: Context, shotIndex: Int): File 
     return File(dir, "CameraCapture_${System.currentTimeMillis()}_$shotIndex.jpg")
 }
 
+private fun normalizeCameraCaptureOrientation(file: File, fallbackRotation: Int) {
+    try {
+        val exif = ExifInterface(file.absolutePath)
+        val exifDegrees = exif.rotationDegrees
+        val rotationToApply = if (exifDegrees != 0) {
+            exifDegrees
+        } else {
+            when (fallbackRotation) {
+                Surface.ROTATION_90 -> 90
+                Surface.ROTATION_180 -> 180
+                Surface.ROTATION_270 -> 270
+                else -> 0
+            }
+        }
+        if (rotationToApply == 0) return
+
+        val original = Bitmap.createBitmap(
+            ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, _, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                decoder.isMutableRequired = false
+            }
+        )
+        val matrix = Matrix().apply { postRotate(rotationToApply.toFloat()) }
+        val rotated = Bitmap.createBitmap(original, 0, 0, original.width, original.height, matrix, true)
+        if (rotated !== original && !original.isRecycled) {
+            original.recycle()
+        }
+        FileOutputStream(file).use { out ->
+            rotated.compress(Bitmap.CompressFormat.JPEG, 95, out)
+        }
+        if (!rotated.isRecycled) rotated.recycle()
+
+        exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
+        exif.saveAttributes()
+    } catch (_: Exception) {
+        // Leave file as-is if rotation fails
+    }
+}
+
 private data class AccelerometerOrientation(
     val rotation: Int,
     val uiRotationDegrees: Float
@@ -541,11 +604,12 @@ private fun rememberAccelerometerOrientation(): AccelerometerOrientation {
                 val x = event.values.getOrNull(0) ?: 0f
                 val y = event.values.getOrNull(1) ?: 0f
 
+                // Swapped 90/270 vs prior build to fix upside-down captures on both left & right tilts
                 if (abs(x) > abs(y) && abs(x) > 4.5f) {
                     val next = if (x > 0f) {
-                        AccelerometerOrientation(rotation = Surface.ROTATION_270, uiRotationDegrees = 90f)
+                        AccelerometerOrientation(rotation = Surface.ROTATION_90, uiRotationDegrees = 90f)
                     } else {
-                        AccelerometerOrientation(rotation = Surface.ROTATION_90, uiRotationDegrees = -90f)
+                        AccelerometerOrientation(rotation = Surface.ROTATION_270, uiRotationDegrees = -90f)
                     }
                     if (next != state) {
                         state = next
@@ -737,7 +801,8 @@ private fun CustomCameraCaptureScreen(
                 onClick = {
                     if (isCapturing) return@Button
                     isCapturing = true
-                    imageCapture.targetRotation = accelOrientation.rotation
+                    val capturedRotation = accelOrientation.rotation
+                    imageCapture.targetRotation = capturedRotation
                     val outFile = createTempCameraCaptureFile(context, stagedCount + 1)
                     val outputOptions = ImageCapture.OutputFileOptions.Builder(outFile).build()
                     imageCapture.takePicture(
@@ -745,8 +810,9 @@ private fun CustomCameraCaptureScreen(
                         ContextCompat.getMainExecutor(context),
                         object : ImageCapture.OnImageSavedCallback {
                             override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                                normalizeCameraCaptureOrientation(outFile, capturedRotation)
                                 isCapturing = false
-                                val savedUri = outputFileResults.savedUri ?: Uri.fromFile(outFile)
+                                val savedUri = Uri.fromFile(outFile)
                                 onCapturePhoto(outFile, savedUri)
                             }
 
@@ -831,6 +897,144 @@ private fun TopRightCameraLogoButton(
                 style = Stroke(width = strokeW)
             )
         }
+    }
+}
+
+@Composable
+private fun ScanFromDifferentAnglesSection(
+    enabled: Boolean,
+    checked: Boolean,
+    angles: List<Int>,
+    onToggleChecked: (Boolean) -> Unit,
+    onAddAngle: (Int) -> Unit,
+    onRemoveAngle: (Int) -> Unit
+) {
+    val context = LocalContext.current
+    var showAddDialog by remember { mutableStateOf(false) }
+    var angleInput by remember { mutableStateOf("") }
+    var errorText by remember { mutableStateOf<String?>(null) }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = androidx.compose.ui.graphics.Color(0xFF151820),
+        border = BorderStroke(1.dp, androidx.compose.ui.graphics.Color(0xFF282E3D))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = enabled) { onToggleChecked(!checked) },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Checkbox(
+                    checked = checked,
+                    enabled = enabled,
+                    onCheckedChange = { onToggleChecked(it) }
+                )
+                Text(
+                    text = "Scan From Different Angles",
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = androidx.compose.ui.graphics.Color.White
+                )
+            }
+
+            Text(
+                text = "Selected angles",
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                color = androidx.compose.ui.graphics.Color(0xFFCBD2E1)
+            )
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                angles.forEachIndexed { idx, angle ->
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = androidx.compose.ui.graphics.Color(0xFF1D222D),
+                        border = BorderStroke(1.dp, androidx.compose.ui.graphics.Color(0xFF3A4152)),
+                        modifier = Modifier.clickable(enabled = enabled && angles.size > 1) {
+                            onRemoveAngle(idx)
+                        }
+                    ) {
+                        Text(
+                            text = "${angle}°",
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            color = androidx.compose.ui.graphics.Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
+            OutlinedButton(
+                onClick = {
+                    if (angles.size >= MAX_CUSTOM_ANGLES) {
+                        Toast.makeText(context, "Max $MAX_CUSTOM_ANGLES angles", Toast.LENGTH_SHORT).show()
+                        return@OutlinedButton
+                    }
+                    angleInput = ""
+                    errorText = null
+                    showAddDialog = true
+                },
+                enabled = enabled && angles.size < MAX_CUSTOM_ANGLES,
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text("+", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+
+    if (showAddDialog) {
+        AlertDialog(
+            onDismissRequest = { showAddDialog = false },
+            title = { Text("Add Angle (0 to 360)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    OutlinedTextField(
+                        value = angleInput,
+                        onValueChange = { raw ->
+                            angleInput = raw.filter { it.isDigit() }.take(3)
+                            errorText = null
+                        },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        label = { Text("Integer angle") }
+                    )
+                    if (errorText != null) {
+                        Text(
+                            text = errorText!!,
+                            color = androidx.compose.ui.graphics.Color(0xFFFF7A66),
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val value = angleInput.toIntOrNull()
+                    if (value == null || value !in 0..360) {
+                        errorText = "Enter an integer from 0 to 360"
+                    } else {
+                        onAddAngle(value)
+                        showAddDialog = false
+                    }
+                }) {
+                    Text("Add")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 
@@ -1534,6 +1738,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
     var pdfImageResolution by remember { mutableStateOf(initial.pdfImageResolution) }
     var autoDeleteOriginal by remember { mutableStateOf(initial.autoDeleteOriginal) }
     var scanFiveAngles by remember { mutableStateOf(initial.scanFiveAngles) }
+    var scanAngles by remember { mutableStateOf(initial.scanAngles) }
     var dontSaveIfNoRedaction by remember { mutableStateOf(initial.dontSaveIfNoRedaction) }
     var boundingBoxScale by remember { mutableFloatStateOf(initial.boundingBoxScale) }
     var screenshotReductionPercent by remember { mutableIntStateOf(initial.screenshotReductionPercent) }
@@ -1695,7 +1900,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
     }
 
     val totalSelectedItems = when (selectionSource) {
-        SelectionSource.IMAGES -> selectedUris.size
+        SelectionSource.IMAGES, SelectionSource.FOLDER_IMAGES -> selectedUris.size
         SelectionSource.CAMERA_QUEUE -> stagedCameraShots.size
         SelectionSource.DOCUMENT -> docPageCount
         SelectionSource.NONE -> 0
@@ -1718,6 +1923,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         pdfRes: Int = pdfImageResolution,
         autoDel: Boolean = autoDeleteOriginal,
         fiveAngles: Boolean = scanFiveAngles,
+        angles: List<Int> = scanAngles,
         skipSaveIfZero: Boolean = dontSaveIfNoRedaction,
         boxScale: Float = boundingBoxScale,
         screenshotReduction: Int = screenshotReductionPercent,
@@ -1733,6 +1939,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
             pdfImageResolution = pdfRes,
             autoDeleteOriginal = autoDel,
             scanFiveAngles = fiveAngles,
+            scanAngles = angles,
             dontSaveIfNoRedaction = skipSaveIfZero,
             boundingBoxScale = boxScale,
             screenshotReductionPercent = screenshotReduction,
@@ -1784,7 +1991,8 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         val targetMaxDim = maxDimension
         val targetPdfRes = pdfImageResolution
         val shouldDeleteOriginals = autoDeleteOriginal && sourceSnapshot == SelectionSource.IMAGES
-        val shouldScanFiveAngles = scanFiveAngles
+        val shouldScanAngles = scanFiveAngles
+        val anglesSnapshot = scanAngles.toList()
         val shouldSkipZeroRedactionSave = dontSaveIfNoRedaction && sourceSnapshot == SelectionSource.IMAGES
         val activeBoxScale = boundingBoxScale
         val shouldSeparateRoles = separateThreeRoleCount
@@ -1813,7 +2021,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                     var processed: Bitmap? = null
                     try {
                         val sourceBmp = when (sourceSnapshot) {
-                            SelectionSource.IMAGES ->
+                            SelectionSource.IMAGES, SelectionSource.FOLDER_IMAGES ->
                                 loadSafeScaledBitmap(context, urisSnapshot[index], maxDimension = targetMaxDim)
                             SelectionSource.CAMERA_QUEUE ->
                                 loadSafeScaledBitmap(context, cameraShotsSnapshot[index].uri, maxDimension = targetMaxDim)
@@ -1832,7 +2040,8 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                                     source = sourceBmp,
                                     filters = activeFilters,
                                     boundingBoxScale = activeBoxScale,
-                                    scanFiveAngles = shouldScanFiveAngles
+                                    scanAnglesEnabled = shouldScanAngles,
+                                    scanAngles = anglesSnapshot
                                 )
                             processed = redactedBmp
                             totalStarts += breakdown.startsWithCount
@@ -2057,7 +2266,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                     if (foundImages.isNotEmpty() && firstPreview != null) {
                         PptxSlideCache.clear()
                         clearStagedCameraShots()
-                        selectionSource = SelectionSource.IMAGES
+                        selectionSource = SelectionSource.FOLDER_IMAGES
                         selectedUris = foundImages
                         selectedDocUri = null
                         selectedDocFileName = null
@@ -2302,7 +2511,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                                 currentIndex = targetIdx
                                 scope.launch(Dispatchers.IO) {
                                     val bmp = when (selectionSource) {
-                                        SelectionSource.IMAGES ->
+                                        SelectionSource.IMAGES, SelectionSource.FOLDER_IMAGES ->
                                             loadSafeScaledBitmap(context, selectedUris[targetIdx], maxDimension)
                                         SelectionSource.CAMERA_QUEUE ->
                                             loadSafeScaledBitmap(context, stagedCameraShots[targetIdx].uri, maxDimension)
@@ -2338,7 +2547,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                                 currentIndex = targetIdx
                                 scope.launch(Dispatchers.IO) {
                                     val bmp = when (selectionSource) {
-                                        SelectionSource.IMAGES ->
+                                        SelectionSource.IMAGES, SelectionSource.FOLDER_IMAGES ->
                                             loadSafeScaledBitmap(context, selectedUris[targetIdx], maxDimension)
                                         SelectionSource.CAMERA_QUEUE ->
                                             loadSafeScaledBitmap(context, stagedCameraShots[targetIdx].uri, maxDimension)
@@ -2391,32 +2600,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                     }
                 )
                 Text(
-                    text = "Auto delete original media",
-                    color = androidx.compose.ui.graphics.Color.White,
-                    fontSize = 14.sp
-                )
-            }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(enabled = !isProcessing) {
-                        val next = !scanFiveAngles
-                        scanFiveAngles = next
-                        persistCurrent(fiveAngles = next)
-                    },
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Checkbox(
-                    checked = scanFiveAngles,
-                    enabled = !isProcessing,
-                    onCheckedChange = { checked ->
-                        scanFiveAngles = checked
-                        persistCurrent(fiveAngles = checked)
-                    }
-                )
-                Text(
-                    text = "Scan from 5 angles",
+                    text = "Auto Delete Original Media",
                     color = androidx.compose.ui.graphics.Color.White,
                     fontSize = 14.sp
                 )
@@ -2441,7 +2625,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                     }
                 )
                 Text(
-                    text = "Don't save image if no redaction",
+                    text = "Don't Save As Image If There's Nothing to Redact",
                     color = androidx.compose.ui.graphics.Color.White,
                     fontSize = 14.sp
                 )
@@ -2456,37 +2640,27 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                 )
             }
 
-            if (historyFileNames.isNotEmpty()) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    color = androidx.compose.ui.graphics.Color(0xFF151820),
-                    border = BorderStroke(1.dp, androidx.compose.ui.graphics.Color(0xFF282E3D))
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = "Redacted History",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = androidx.compose.ui.graphics.Color.White
-                        )
-                        historyFileNames.forEach { fileName ->
-                            Text(
-                                text = fileName,
-                                fontSize = 13.sp,
-                                color = androidx.compose.ui.graphics.Color(0xFFCBD2E1),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
+            ScanFromDifferentAnglesSection(
+                enabled = !isProcessing,
+                checked = scanFiveAngles,
+                angles = scanAngles,
+                onToggleChecked = { next ->
+                    scanFiveAngles = next
+                    persistCurrent(fiveAngles = next)
+                },
+                onAddAngle = { angle ->
+                    val next = (scanAngles + angle).take(MAX_CUSTOM_ANGLES)
+                    scanAngles = next
+                    persistCurrent(angles = next)
+                },
+                onRemoveAngle = { idx ->
+                    if (scanAngles.size > 1 && idx in scanAngles.indices) {
+                        val next = scanAngles.filterIndexed { i, _ -> i != idx }
+                        scanAngles = next
+                        persistCurrent(angles = next)
                     }
                 }
-            }
+            )
         }
 
         AnimatedVisibility(
@@ -3238,7 +3412,9 @@ fun redactBitmapWithBreakdown(
     source: Bitmap,
     filters: List<FilterConfig>,
     boundingBoxScale: Float = 2f,
-    scanFiveAngles: Boolean = false
+    scanFiveAngles: Boolean = false,
+    scanAnglesEnabled: Boolean = scanFiveAngles,
+    scanAngles: List<Int> = DEFAULT_SCAN_ANGLES
 ): Pair<Bitmap, RedactionBreakdown> {
     val resultBitmap = source.copy(Bitmap.Config.ARGB_8888, true)
     val canvas = Canvas(resultBitmap)
@@ -3247,7 +3423,11 @@ fun redactBitmapWithBreakdown(
         isAntiAlias = false
     }
 
-    val anglesToScan = if (scanFiveAngles) FIVE_SCAN_ANGLES else listOf(0f)
+    val anglesToScan = if (scanAnglesEnabled) {
+        scanAngles.map { it.toFloat() }.ifEmpty { listOf(0f) }
+    } else {
+        listOf(0f)
+    }
     val allRects = mutableListOf<ColoredRect>()
     var totalStarts = 0
     var totalEnds = 0
