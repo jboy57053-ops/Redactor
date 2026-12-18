@@ -18,6 +18,10 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.pdf.PdfRenderer
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -27,6 +31,7 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.view.Surface
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -64,6 +69,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -132,6 +138,7 @@ private const val KEY_MAX_DIMENSION = "max_dimension"
 private const val KEY_PDF_IMAGE_RESOLUTION = "pdf_image_resolution"
 private const val KEY_AUTO_DELETE_ORIGINAL = "auto_delete_original"
 private const val KEY_SCAN_FIVE_ANGLES = "scan_five_angles"
+private const val KEY_DONT_SAVE_IF_NO_REDACTION = "dont_save_if_no_redaction"
 private const val KEY_BOUNDING_BOX_SCALE = "bounding_box_scale"
 private const val KEY_SCREENSHOT_REDUCTION_PERCENT = "screenshot_reduction_percent"
 private const val KEY_ACCESSIBILITY_TRIGGER_MODE = "accessibility_trigger_mode"
@@ -240,6 +247,7 @@ data class SavedSettings(
     val pdfImageResolution: Int,
     val autoDeleteOriginal: Boolean,
     val scanFiveAngles: Boolean = false,
+    val dontSaveIfNoRedaction: Boolean = false,
     val boundingBoxScale: Float = 2f,
     val screenshotReductionPercent: Int = 0,
     val accessibilityTriggerMode: String = ACCESSIBILITY_TRIGGER_DOUBLE_TAP,
@@ -342,6 +350,7 @@ fun loadSavedPrefs(context: Context): SavedSettings {
 
     val autoDelete = prefs.getBoolean(KEY_AUTO_DELETE_ORIGINAL, false)
     val scanFiveAngles = prefs.getBoolean(KEY_SCAN_FIVE_ANGLES, false)
+    val dontSaveIfNoRedaction = prefs.getBoolean(KEY_DONT_SAVE_IF_NO_REDACTION, false)
 
     val rawScale = prefs.getFloat(KEY_BOUNDING_BOX_SCALE, 2f)
     val validScale = BOUNDING_BOX_SCALE_STEPS.minByOrNull { abs(it - rawScale) } ?: 2f
@@ -370,6 +379,7 @@ fun loadSavedPrefs(context: Context): SavedSettings {
         pdfImageResolution = validPdfRes,
         autoDeleteOriginal = autoDelete,
         scanFiveAngles = scanFiveAngles,
+        dontSaveIfNoRedaction = dontSaveIfNoRedaction,
         boundingBoxScale = validScale,
         screenshotReductionPercent = validReduction,
         accessibilityTriggerMode = validTrigger,
@@ -386,6 +396,7 @@ private fun savePrefs(
     pdfImageResolution: Int,
     autoDeleteOriginal: Boolean,
     scanFiveAngles: Boolean,
+    dontSaveIfNoRedaction: Boolean,
     boundingBoxScale: Float,
     screenshotReductionPercent: Int,
     accessibilityTriggerMode: String,
@@ -410,6 +421,7 @@ private fun savePrefs(
         .putInt(KEY_PDF_IMAGE_RESOLUTION, pdfImageResolution)
         .putBoolean(KEY_AUTO_DELETE_ORIGINAL, autoDeleteOriginal)
         .putBoolean(KEY_SCAN_FIVE_ANGLES, scanFiveAngles)
+        .putBoolean(KEY_DONT_SAVE_IF_NO_REDACTION, dontSaveIfNoRedaction)
         .putFloat(KEY_BOUNDING_BOX_SCALE, boundingBoxScale)
         .putInt(KEY_SCREENSHOT_REDUCTION_PERCENT, screenshotReductionPercent)
         .putString(KEY_ACCESSIBILITY_TRIGGER_MODE, accessibilityTriggerMode)
@@ -442,9 +454,123 @@ private fun resolveDisplayFileName(context: Context, uri: Uri, fallbackPrefix: S
     return if (!tail.isNullOrBlank()) tail else "$fallbackPrefix.bin"
 }
 
+private fun isImageFileNameOrMime(name: String, mime: String?): Boolean {
+    val cleanMime = mime?.lowercase().orEmpty()
+    if (cleanMime.startsWith("image/")) return true
+    val lowerName = name.lowercase()
+    return lowerName.endsWith(".jpg") ||
+        lowerName.endsWith(".jpeg") ||
+        lowerName.endsWith(".png") ||
+        lowerName.endsWith(".webp") ||
+        lowerName.endsWith(".heic") ||
+        lowerName.endsWith(".heif")
+}
+
+private fun collectImageUrisFromFolder(context: Context, treeUri: Uri): List<Uri> {
+    val rootDocId = DocumentsContract.getTreeDocumentId(treeUri)
+    val result = mutableListOf<Uri>()
+    val queue = ArrayDeque<String>()
+    queue.add(rootDocId)
+    val visited = mutableSetOf<String>()
+
+    while (queue.isNotEmpty() && result.size < MAX_SELECTED_PHOTOS) {
+        val docId = queue.removeFirst()
+        if (!visited.add(docId)) continue
+
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, docId)
+        try {
+            context.contentResolver.query(
+                childrenUri,
+                arrayOf(
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE
+                ),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+
+                while (cursor.moveToNext() && result.size < MAX_SELECTED_PHOTOS) {
+                    val childId = if (idIdx != -1) cursor.getString(idIdx) else null ?: continue
+                    val childName = if (nameIdx != -1) cursor.getString(nameIdx).orEmpty() else ""
+                    val childMime = if (mimeIdx != -1) cursor.getString(mimeIdx) else null
+
+                    if (childMime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        queue.add(childId)
+                    } else if (isImageFileNameOrMime(childName, childMime)) {
+                        result.add(DocumentsContract.buildDocumentUriUsingTree(treeUri, childId))
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Skip unreadable folder
+        }
+    }
+
+    return result
+}
+
 private fun createTempCameraCaptureFile(context: Context, shotIndex: Int): File {
     val dir = File(context.cacheDir, "camera_captures").apply { mkdirs() }
     return File(dir, "CameraCapture_${System.currentTimeMillis()}_$shotIndex.jpg")
+}
+
+private data class AccelerometerOrientation(
+    val rotation: Int,
+    val uiRotationDegrees: Float
+)
+
+@Composable
+private fun rememberAccelerometerOrientation(): AccelerometerOrientation {
+    val context = LocalContext.current
+    var state by remember {
+        mutableStateOf(AccelerometerOrientation(rotation = Surface.ROTATION_0, uiRotationDegrees = 0f))
+    }
+
+    DisposableEffect(context) {
+        val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+        val accelerometer = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+
+        val listener = object : SensorEventListener {
+            override fun onSensorChanged(event: SensorEvent) {
+                if (event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
+                val x = event.values.getOrNull(0) ?: 0f
+                val y = event.values.getOrNull(1) ?: 0f
+
+                if (abs(x) > abs(y) && abs(x) > 4.5f) {
+                    val next = if (x > 0f) {
+                        AccelerometerOrientation(rotation = Surface.ROTATION_270, uiRotationDegrees = 90f)
+                    } else {
+                        AccelerometerOrientation(rotation = Surface.ROTATION_90, uiRotationDegrees = -90f)
+                    }
+                    if (next != state) {
+                        state = next
+                    }
+                } else if (abs(y) > abs(x) && abs(y) > 4.5f) {
+                    val next = AccelerometerOrientation(rotation = Surface.ROTATION_0, uiRotationDegrees = 0f)
+                    if (next != state) {
+                        state = next
+                    }
+                }
+            }
+
+            override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+        }
+
+        if (sensorManager != null && accelerometer != null) {
+            sensorManager.registerListener(listener, accelerometer, SensorManager.SENSOR_DELAY_UI)
+        }
+
+        onDispose {
+            sensorManager?.unregisterListener(listener)
+        }
+    }
+
+    return state
 }
 
 @Composable
@@ -458,12 +584,23 @@ private fun CustomCameraCaptureScreen(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val previewView = remember { PreviewView(context) }
+    val accelOrientation = rememberAccelerometerOrientation()
+    val animatedUiRotation by animateFloatAsState(
+        targetValue = accelOrientation.uiRotationDegrees,
+        animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+        label = "camera_accel_ui_rotation"
+    )
+
     val imageCapture = remember {
         ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
             .build()
     }
     var isCapturing by remember { mutableStateOf(false) }
+
+    LaunchedEffect(accelOrientation.rotation) {
+        imageCapture.targetRotation = accelOrientation.rotation
+    }
 
     DisposableEffect(lifecycleOwner) {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
@@ -474,9 +611,13 @@ private fun CustomCameraCaptureScreen(
             try {
                 val provider = cameraProviderFuture.get()
                 boundProvider = provider
-                val preview = Preview.Builder().build().also {
-                    it.surfaceProvider = previewView.surfaceProvider
-                }
+                val preview = Preview.Builder()
+                    .setTargetRotation(accelOrientation.rotation)
+                    .build()
+                    .also {
+                        it.surfaceProvider = previewView.surfaceProvider
+                    }
+                imageCapture.targetRotation = accelOrientation.rotation
                 provider.unbindAll()
                 provider.bindToLifecycle(
                     lifecycleOwner,
@@ -524,6 +665,7 @@ private fun CustomCameraCaptureScreen(
                 onClick = {
                     if (!isCapturing) onCancelAll()
                 },
+                modifier = Modifier.rotate(animatedUiRotation),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = androidx.compose.ui.graphics.Color(0xFFD32F2F),
                     contentColor = androidx.compose.ui.graphics.Color.White
@@ -534,6 +676,7 @@ private fun CustomCameraCaptureScreen(
             }
 
             Surface(
+                modifier = Modifier.rotate(animatedUiRotation),
                 shape = RoundedCornerShape(14.dp),
                 color = androidx.compose.ui.graphics.Color(0xCC12151C),
                 border = BorderStroke(1.dp, androidx.compose.ui.graphics.Color(0xFF4A5568))
@@ -584,6 +727,7 @@ private fun CustomCameraCaptureScreen(
                     }
                 },
                 enabled = !isCapturing && stagedCount > 0,
+                modifier = Modifier.rotate(animatedUiRotation),
                 shape = RoundedCornerShape(12.dp)
             ) {
                 Text("OK", fontWeight = FontWeight.Bold)
@@ -593,6 +737,7 @@ private fun CustomCameraCaptureScreen(
                 onClick = {
                     if (isCapturing) return@Button
                     isCapturing = true
+                    imageCapture.targetRotation = accelOrientation.rotation
                     val outFile = createTempCameraCaptureFile(context, stagedCount + 1)
                     val outputOptions = ImageCapture.OutputFileOptions.Builder(outFile).build()
                     imageCapture.takePicture(
@@ -618,7 +763,9 @@ private fun CustomCameraCaptureScreen(
                     )
                 },
                 enabled = !isCapturing,
-                modifier = Modifier.size(72.dp),
+                modifier = Modifier
+                    .size(72.dp)
+                    .rotate(animatedUiRotation),
                 shape = RoundedCornerShape(50),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = androidx.compose.ui.graphics.Color.White,
@@ -629,6 +776,60 @@ private fun CustomCameraCaptureScreen(
             }
 
             Spacer(modifier = Modifier.width(64.dp))
+        }
+    }
+}
+
+@Composable
+private fun TopRightCameraLogoButton(
+    onClick: () -> Unit,
+    enabled: Boolean
+) {
+    Box(
+        modifier = Modifier
+            .size(44.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        ComposeCanvas(modifier = Modifier.size(24.dp)) {
+            val w = size.width
+            val h = size.height
+            val color = androidx.compose.ui.graphics.Color.White
+            val strokeW = size.minDimension * 0.085f
+
+            val bodyTop = h * 0.28f
+            val bodyHeight = h * 0.50f
+            drawRoundRect(
+                color = color,
+                topLeft = Offset(w * 0.10f, bodyTop),
+                size = Size(w * 0.80f, bodyHeight),
+                cornerRadius = CornerRadius(w * 0.12f, w * 0.12f),
+                style = Stroke(width = strokeW)
+            )
+
+            val turretPath = Path().apply {
+                moveTo(w * 0.32f, bodyTop)
+                lineTo(w * 0.38f, h * 0.16f)
+                lineTo(w * 0.62f, h * 0.16f)
+                lineTo(w * 0.68f, bodyTop)
+            }
+            drawPath(
+                path = turretPath,
+                color = color,
+                style = Stroke(
+                    width = strokeW,
+                    cap = StrokeCap.Round,
+                    join = StrokeJoin.Round
+                )
+            )
+
+            drawCircle(
+                color = color,
+                radius = size.minDimension * 0.15f,
+                center = Offset(w * 0.50f, bodyTop + bodyHeight * 0.50f),
+                style = Stroke(width = strokeW)
+            )
         }
     }
 }
@@ -1333,6 +1534,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
     var pdfImageResolution by remember { mutableStateOf(initial.pdfImageResolution) }
     var autoDeleteOriginal by remember { mutableStateOf(initial.autoDeleteOriginal) }
     var scanFiveAngles by remember { mutableStateOf(initial.scanFiveAngles) }
+    var dontSaveIfNoRedaction by remember { mutableStateOf(initial.dontSaveIfNoRedaction) }
     var boundingBoxScale by remember { mutableFloatStateOf(initial.boundingBoxScale) }
     var screenshotReductionPercent by remember { mutableIntStateOf(initial.screenshotReductionPercent) }
     var accessibilityTriggerMode by remember { mutableStateOf(initial.accessibilityTriggerMode) }
@@ -1516,6 +1718,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         pdfRes: Int = pdfImageResolution,
         autoDel: Boolean = autoDeleteOriginal,
         fiveAngles: Boolean = scanFiveAngles,
+        skipSaveIfZero: Boolean = dontSaveIfNoRedaction,
         boxScale: Float = boundingBoxScale,
         screenshotReduction: Int = screenshotReductionPercent,
         triggerMode: String = accessibilityTriggerMode,
@@ -1530,6 +1733,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
             pdfImageResolution = pdfRes,
             autoDeleteOriginal = autoDel,
             scanFiveAngles = fiveAngles,
+            dontSaveIfNoRedaction = skipSaveIfZero,
             boundingBoxScale = boxScale,
             screenshotReductionPercent = screenshotReduction,
             accessibilityTriggerMode = triggerMode,
@@ -1551,6 +1755,18 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         isDrawerOpen = false
     }
 
+    fun openCameraWithPermissionCheck() {
+        val granted = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            isCameraUiOpen = true
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
     fun startRedactionBatch() {
         if (totalSelectedItems == 0) return
         val activeFilters = collectCurrentFilters()
@@ -1569,6 +1785,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         val targetPdfRes = pdfImageResolution
         val shouldDeleteOriginals = autoDeleteOriginal && sourceSnapshot == SelectionSource.IMAGES
         val shouldScanFiveAngles = scanFiveAngles
+        val shouldSkipZeroRedactionSave = dontSaveIfNoRedaction && sourceSnapshot == SelectionSource.IMAGES
         val activeBoxScale = boundingBoxScale
         val shouldSeparateRoles = separateThreeRoleCount
 
@@ -1584,6 +1801,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
             var totalStarts = 0
             var totalEnds = 0
             var totalContains = 0
+            var skippedZeroCount = 0
             val directlyDeletedUris = mutableListOf<Uri>()
             val needsPermissionUris = mutableListOf<Uri>()
             val recordedNames = mutableListOf<String>()
@@ -1621,23 +1839,27 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                             totalEnds += breakdown.endsWithCount
                             totalContains += breakdown.containsCount
 
-                            val prefix = if (sourceSnapshot == SelectionSource.CAMERA_QUEUE) {
-                                "Redacted_Camera"
+                            if (shouldSkipZeroRedactionSave && breakdown.totalCount == 0) {
+                                skippedZeroCount++
                             } else {
-                                "Redacted"
-                            }
-                            val filename = "${prefix}_${System.currentTimeMillis()}_${index + 1}.png"
-                            saveImageToPictures(context, filename) { out ->
-                                redactedBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-                            }
-                            recordedNames.add(filename)
-
-                            if (shouldDeleteOriginals && index in urisSnapshot.indices) {
-                                val sourceUri = urisSnapshot[index]
-                                if (tryDeleteDirectly(context, sourceUri)) {
-                                    directlyDeletedUris.add(sourceUri)
+                                val prefix = if (sourceSnapshot == SelectionSource.CAMERA_QUEUE) {
+                                    "Redacted_Camera"
                                 } else {
-                                    needsPermissionUris.add(resolveMediaStoreImageUri(context, sourceUri))
+                                    "Redacted"
+                                }
+                                val filename = "${prefix}_${System.currentTimeMillis()}_${index + 1}.png"
+                                saveImageToPictures(context, filename) { out ->
+                                    redactedBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+                                }
+                                recordedNames.add(filename)
+
+                                if (shouldDeleteOriginals && index in urisSnapshot.indices) {
+                                    val sourceUri = urisSnapshot[index]
+                                    if (tryDeleteDirectly(context, sourceUri)) {
+                                        directlyDeletedUris.add(sourceUri)
+                                    } else {
+                                        needsPermissionUris.add(resolveMediaStoreImageUri(context, sourceUri))
+                                    }
                                 }
                             }
 
@@ -1722,10 +1944,15 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                         }
                     }
                     val totalFilteredWords = totalStarts + totalEnds + totalContains
-                    summaryResultText = if (shouldSeparateRoles) {
+                    val baseSummary = if (shouldSeparateRoles) {
                         "Starts with = $totalStarts | Ends With = $totalEnds | Contains = $totalContains"
                     } else {
                         "$totalFilteredWords Words have been filtered"
+                    }
+                    summaryResultText = if (skippedZeroCount > 0) {
+                        "$baseSummary ($skippedZeroCount not saved)"
+                    } else {
+                        baseSummary
                     }
                 }
             } catch (e: Exception) {
@@ -1815,6 +2042,42 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         }
     }
 
+    val folderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri: Uri? ->
+        if (treeUri != null) {
+            scope.launch(Dispatchers.IO) {
+                val foundImages = collectImageUrisFromFolder(context, treeUri)
+                val firstPreview = if (foundImages.isNotEmpty()) {
+                    loadSafeScaledBitmap(context, foundImages[0], maxDimension = maxDimension)
+                } else {
+                    null
+                }
+                withContext(Dispatchers.Main) {
+                    if (foundImages.isNotEmpty() && firstPreview != null) {
+                        PptxSlideCache.clear()
+                        clearStagedCameraShots()
+                        selectionSource = SelectionSource.IMAGES
+                        selectedUris = foundImages
+                        selectedDocUri = null
+                        selectedDocFileName = null
+                        docPageCount = 0
+                        currentIndex = 0
+                        summaryResultText = ""
+                        showProgressUi = false
+                        previewBitmap = replacePreviewBitmap(previewBitmap, firstPreview)
+                    } else {
+                        Toast.makeText(
+                            context,
+                            "No images found in selected folder",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+        }
+    }
+
     val documentPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
@@ -1874,10 +2137,16 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 ThreeBarsMenuButton(
                     onClick = { isDrawerOpen = true },
+                    enabled = !isProcessing
+                )
+
+                TopRightCameraLogoButton(
+                    onClick = { openCameraWithPermissionCheck() },
                     enabled = !isProcessing
                 )
             }
@@ -1912,28 +2181,12 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
             }
 
             OutlinedButton(
-                onClick = {
-                    val granted = ContextCompat.checkSelfPermission(
-                        context,
-                        Manifest.permission.CAMERA
-                    ) == PackageManager.PERMISSION_GRANTED
-                    if (granted) {
-                        isCameraUiOpen = true
-                    } else {
-                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-                    }
-                },
+                onClick = { folderPicker.launch(null) },
                 enabled = !isProcessing,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp)
             ) {
-                Text(
-                    if (selectionSource == SelectionSource.CAMERA_QUEUE && stagedCameraShots.isNotEmpty()) {
-                        "Open Camera (${stagedCameraShots.size} queued)"
-                    } else {
-                        "Capture Photo"
-                    }
-                )
+                Text("Select Photos In Files")
             }
 
             if (selectionSource == SelectionSource.CAMERA_QUEUE && stagedCameraShots.isNotEmpty()) {
@@ -2164,6 +2417,31 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                 )
                 Text(
                     text = "Scan from 5 angles",
+                    color = androidx.compose.ui.graphics.Color.White,
+                    fontSize = 14.sp
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = !isProcessing) {
+                        val next = !dontSaveIfNoRedaction
+                        dontSaveIfNoRedaction = next
+                        persistCurrent(skipSaveIfZero = next)
+                    },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Checkbox(
+                    checked = dontSaveIfNoRedaction,
+                    enabled = !isProcessing,
+                    onCheckedChange = { checked ->
+                        dontSaveIfNoRedaction = checked
+                        persistCurrent(skipSaveIfZero = checked)
+                    }
+                )
+                Text(
+                    text = "Don't save image if no redaction",
                     color = androidx.compose.ui.graphics.Color.White,
                     fontSize = 14.sp
                 )
