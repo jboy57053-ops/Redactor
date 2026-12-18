@@ -267,6 +267,10 @@ fun shouldSkipSavingScreenshotOnZeroRedaction(context: Context): Boolean {
     return loadSavedPrefs(context).dontSaveScreenshotIfNoRedaction
 }
 
+fun shouldSaveScreenshot(context: Context, filteredWordsCount: Int): Boolean {
+    return !shouldSkipSavingScreenshotOnZeroRedaction(context) || filteredWordsCount > 0
+}
+
 fun buildActiveFilters(saved: SavedSettings): List<FilterConfig> {
     return buildList {
         if (saved.f1.letters.isNotBlank() && (saved.f1.endsWith || saved.f1.startsWith || saved.f1.contains)) {
@@ -1916,7 +1920,8 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                 reducedCapture.recycle()
             }
             previewBitmap = replacePreviewBitmap(previewBitmap, displayCapture)
-            summaryResultText = if (dontSaveScreenshotIfNoRedaction && captured.filteredWordsCount == 0) {
+            val wasSkipped = dontSaveScreenshotIfNoRedaction && captured.filteredWordsCount == 0
+            summaryResultText = if (wasSkipped) {
                 "0 Words have been filtered (Screenshot not saved)"
             } else {
                 "${captured.filteredWordsCount} Words have been filtered (Screen Capture)"
@@ -2808,7 +2813,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                     }
                 )
                 Text(
-                    text = "Don't Save As Image If There's Nothing to Redact",
+                    text = "Don't Save The Image If No Redaction",
                     color = androidx.compose.ui.graphics.Color.White,
                     fontSize = 14.sp
                 )
