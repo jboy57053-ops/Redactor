@@ -92,7 +92,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
-import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
@@ -103,11 +102,12 @@ import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import org.xmlpull.v1.XmlPullParser
 import org.xmlpull.v1.XmlPullParserFactory
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileOutputStream
 import java.io.OutputStream
 import java.util.zip.ZipInputStream
 import kotlin.math.PI
@@ -144,6 +144,7 @@ private const val KEY_AUTO_DELETE_ORIGINAL = "auto_delete_original"
 private const val KEY_SCAN_FIVE_ANGLES = "scan_five_angles"
 private const val KEY_SCAN_ANGLES_LIST = "scan_angles_list"
 private const val KEY_DONT_SAVE_IF_NO_REDACTION = "dont_save_if_no_redaction"
+private const val KEY_DONT_SAVE_SCREENSHOT_IF_NO_REDACTION = "dont_save_screenshot_if_no_redaction"
 private const val KEY_BOUNDING_BOX_SCALE = "bounding_box_scale"
 private const val KEY_SCREENSHOT_REDUCTION_PERCENT = "screenshot_reduction_percent"
 private const val KEY_ACCESSIBILITY_TRIGGER_MODE = "accessibility_trigger_mode"
@@ -254,12 +255,17 @@ data class SavedSettings(
     val scanFiveAngles: Boolean = false,
     val scanAngles: List<Int> = DEFAULT_SCAN_ANGLES,
     val dontSaveIfNoRedaction: Boolean = false,
+    val dontSaveScreenshotIfNoRedaction: Boolean = false,
     val boundingBoxScale: Float = 2f,
     val screenshotReductionPercent: Int = 0,
     val accessibilityTriggerMode: String = ACCESSIBILITY_TRIGGER_DOUBLE_TAP,
     val separateThreeRoleCount: Boolean = false,
     val historyFileNames: List<String> = emptyList()
 )
+
+fun shouldSkipSavingScreenshotOnZeroRedaction(context: Context): Boolean {
+    return loadSavedPrefs(context).dontSaveScreenshotIfNoRedaction
+}
 
 fun buildActiveFilters(saved: SavedSettings): List<FilterConfig> {
     return buildList {
@@ -372,6 +378,7 @@ fun loadSavedPrefs(context: Context): SavedSettings {
     val scanFiveAngles = prefs.getBoolean(KEY_SCAN_FIVE_ANGLES, false)
     val scanAngles = decodeAngles(prefs.getString(KEY_SCAN_ANGLES_LIST, null))
     val dontSaveIfNoRedaction = prefs.getBoolean(KEY_DONT_SAVE_IF_NO_REDACTION, false)
+    val dontSaveScreenshotIfNoRedaction = prefs.getBoolean(KEY_DONT_SAVE_SCREENSHOT_IF_NO_REDACTION, false)
 
     val rawScale = prefs.getFloat(KEY_BOUNDING_BOX_SCALE, 2f)
     val validScale = BOUNDING_BOX_SCALE_STEPS.minByOrNull { abs(it - rawScale) } ?: 2f
@@ -402,6 +409,7 @@ fun loadSavedPrefs(context: Context): SavedSettings {
         scanFiveAngles = scanFiveAngles,
         scanAngles = scanAngles,
         dontSaveIfNoRedaction = dontSaveIfNoRedaction,
+        dontSaveScreenshotIfNoRedaction = dontSaveScreenshotIfNoRedaction,
         boundingBoxScale = validScale,
         screenshotReductionPercent = validReduction,
         accessibilityTriggerMode = validTrigger,
@@ -420,6 +428,7 @@ private fun savePrefs(
     scanFiveAngles: Boolean,
     scanAngles: List<Int>,
     dontSaveIfNoRedaction: Boolean,
+    dontSaveScreenshotIfNoRedaction: Boolean,
     boundingBoxScale: Float,
     screenshotReductionPercent: Int,
     accessibilityTriggerMode: String,
@@ -446,12 +455,114 @@ private fun savePrefs(
         .putBoolean(KEY_SCAN_FIVE_ANGLES, scanFiveAngles)
         .putString(KEY_SCAN_ANGLES_LIST, encodeAngles(scanAngles))
         .putBoolean(KEY_DONT_SAVE_IF_NO_REDACTION, dontSaveIfNoRedaction)
+        .putBoolean(KEY_DONT_SAVE_SCREENSHOT_IF_NO_REDACTION, dontSaveScreenshotIfNoRedaction)
         .putFloat(KEY_BOUNDING_BOX_SCALE, boundingBoxScale)
         .putInt(KEY_SCREENSHOT_REDUCTION_PERCENT, screenshotReductionPercent)
         .putString(KEY_ACCESSIBILITY_TRIGGER_MODE, accessibilityTriggerMode)
         .putBoolean(KEY_SEPARATE_THREE_ROLE_COUNT, separateThreeRoleCount)
         .putString(KEY_REDACTION_HISTORY, encodeHistory(historyFileNames))
         .apply()
+}
+
+private fun exportSettingsToJson(settings: SavedSettings): String {
+    fun filterToJson(f: FilterConfig) = JSONObject().apply {
+        put("letters", f.letters)
+        put("endsWith", f.endsWith)
+        put("startsWith", f.startsWith)
+        put("contains", f.contains)
+        put("mode", f.mode)
+        put("colorName", f.colorName)
+    }
+    return JSONObject().apply {
+        put("version", 1)
+        put("f1", filterToJson(settings.f1))
+        put("f2", filterToJson(settings.f2))
+        put("maxDimension", settings.maxDimension)
+        put("pdfImageResolution", settings.pdfImageResolution)
+        put("autoDeleteOriginal", settings.autoDeleteOriginal)
+        put("scanFiveAngles", settings.scanFiveAngles)
+        put("scanAngles", JSONArray(settings.scanAngles))
+        put("dontSaveIfNoRedaction", settings.dontSaveIfNoRedaction)
+        put("dontSaveScreenshotIfNoRedaction", settings.dontSaveScreenshotIfNoRedaction)
+        put("boundingBoxScale", settings.boundingBoxScale.toDouble())
+        put("screenshotReductionPercent", settings.screenshotReductionPercent)
+        put("accessibilityTriggerMode", settings.accessibilityTriggerMode)
+        put("separateThreeRoleCount", settings.separateThreeRoleCount)
+    }.toString(2)
+}
+
+private fun importSettingsFromJson(jsonText: String, fallback: SavedSettings): SavedSettings {
+    val root = JSONObject(jsonText)
+    fun jsonToFilter(obj: JSONObject?, default: FilterConfig): FilterConfig {
+        if (obj == null) return default
+        return FilterConfig(
+            letters = obj.optString("letters", default.letters),
+            endsWith = obj.optBoolean("endsWith", default.endsWith),
+            startsWith = obj.optBoolean("startsWith", default.startsWith),
+            contains = obj.optBoolean("contains", default.contains),
+            mode = obj.optString("mode", default.mode).let {
+                if (it == MODE_LETRA) MODE_LETRA else MODE_SAL
+            },
+            colorName = obj.optString("colorName", default.colorName).let {
+                if (it in COLOR_OPTIONS) it else "Black"
+            }
+        )
+    }
+
+    val anglesArray = root.optJSONArray("scanAngles")
+    val parsedAngles = if (anglesArray != null) {
+        buildList {
+            for (i in 0 until anglesArray.length()) {
+                val v = anglesArray.optInt(i, -1)
+                if (v in 0..360) add(v)
+            }
+        }.take(MAX_CUSTOM_ANGLES).ifEmpty { DEFAULT_SCAN_ANGLES }
+    } else {
+        fallback.scanAngles
+    }
+
+    val dim = root.optInt("maxDimension", fallback.maxDimension)
+    val validDim = if (dim in DIMENSION_PRESETS) dim else fallback.maxDimension
+
+    val pdfRes = root.optInt("pdfImageResolution", fallback.pdfImageResolution)
+    val validPdfRes = if (pdfRes in PDF_RESOLUTION_PRESETS) pdfRes else fallback.pdfImageResolution
+
+    val reduction = root.optInt("screenshotReductionPercent", fallback.screenshotReductionPercent)
+    val validReduction = if (reduction in SCREENSHOT_REDUCTION_PERCENT_PRESETS) {
+        reduction
+    } else {
+        fallback.screenshotReductionPercent
+    }
+
+    val rawScale = root.optDouble("boundingBoxScale", fallback.boundingBoxScale.toDouble()).toFloat()
+    val validScale = BOUNDING_BOX_SCALE_STEPS.minByOrNull { abs(it - rawScale) } ?: fallback.boundingBoxScale
+
+    val trigger = root.optString("accessibilityTriggerMode", fallback.accessibilityTriggerMode)
+    val validTrigger = if (trigger == ACCESSIBILITY_TRIGGER_SINGLE_TAP) {
+        ACCESSIBILITY_TRIGGER_SINGLE_TAP
+    } else {
+        ACCESSIBILITY_TRIGGER_DOUBLE_TAP
+    }
+
+    return SavedSettings(
+        f1 = jsonToFilter(root.optJSONObject("f1"), fallback.f1),
+        f2 = jsonToFilter(root.optJSONObject("f2"), fallback.f2),
+        maxDimension = validDim,
+        pdfImageResolution = validPdfRes,
+        autoDeleteOriginal = root.optBoolean("autoDeleteOriginal", fallback.autoDeleteOriginal),
+        scanFiveAngles = root.optBoolean("scanFiveAngles", fallback.scanFiveAngles),
+        scanAngles = parsedAngles,
+        dontSaveIfNoRedaction = root.optBoolean("dontSaveIfNoRedaction", fallback.dontSaveIfNoRedaction),
+        dontSaveScreenshotIfNoRedaction = root.optBoolean(
+            "dontSaveScreenshotIfNoRedaction",
+            fallback.dontSaveScreenshotIfNoRedaction
+        ),
+        boundingBoxScale = validScale,
+        screenshotReductionPercent = validReduction,
+        accessibilityTriggerMode = validTrigger,
+        separateThreeRoleCount = root.optBoolean("separateThreeRoleCount", fallback.separateThreeRoleCount),
+        historyFileNames = fallback.historyFileNames
+    )
 }
 
 private fun resolveDisplayFileName(context: Context, uri: Uri, fallbackPrefix: String): String {
@@ -543,45 +654,6 @@ private fun createTempCameraCaptureFile(context: Context, shotIndex: Int): File 
     return File(dir, "CameraCapture_${System.currentTimeMillis()}_$shotIndex.jpg")
 }
 
-private fun normalizeCameraCaptureOrientation(file: File, fallbackRotation: Int) {
-    try {
-        val exif = ExifInterface(file.absolutePath)
-        val exifDegrees = exif.rotationDegrees
-        val rotationToApply = if (exifDegrees != 0) {
-            exifDegrees
-        } else {
-            when (fallbackRotation) {
-                Surface.ROTATION_90 -> 90
-                Surface.ROTATION_180 -> 180
-                Surface.ROTATION_270 -> 270
-                else -> 0
-            }
-        }
-        if (rotationToApply == 0) return
-
-        val original = Bitmap.createBitmap(
-            ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, _, _ ->
-                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                decoder.isMutableRequired = false
-            }
-        )
-        val matrix = Matrix().apply { postRotate(rotationToApply.toFloat()) }
-        val rotated = Bitmap.createBitmap(original, 0, 0, original.width, original.height, matrix, true)
-        if (rotated !== original && !original.isRecycled) {
-            original.recycle()
-        }
-        FileOutputStream(file).use { out ->
-            rotated.compress(Bitmap.CompressFormat.JPEG, 95, out)
-        }
-        if (!rotated.isRecycled) rotated.recycle()
-
-        exif.setAttribute(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL.toString())
-        exif.saveAttributes()
-    } catch (_: Exception) {
-        // Leave file as-is if rotation fails
-    }
-}
-
 private data class AccelerometerOrientation(
     val rotation: Int,
     val uiRotationDegrees: Float
@@ -604,7 +676,6 @@ private fun rememberAccelerometerOrientation(): AccelerometerOrientation {
                 val x = event.values.getOrNull(0) ?: 0f
                 val y = event.values.getOrNull(1) ?: 0f
 
-                // Swapped 90/270 vs prior build to fix upside-down captures on both left & right tilts
                 if (abs(x) > abs(y) && abs(x) > 4.5f) {
                     val next = if (x > 0f) {
                         AccelerometerOrientation(rotation = Surface.ROTATION_90, uiRotationDegrees = 90f)
@@ -801,8 +872,7 @@ private fun CustomCameraCaptureScreen(
                 onClick = {
                     if (isCapturing) return@Button
                     isCapturing = true
-                    val capturedRotation = accelOrientation.rotation
-                    imageCapture.targetRotation = capturedRotation
+                    imageCapture.targetRotation = accelOrientation.rotation
                     val outFile = createTempCameraCaptureFile(context, stagedCount + 1)
                     val outputOptions = ImageCapture.OutputFileOptions.Builder(outFile).build()
                     imageCapture.takePicture(
@@ -810,7 +880,6 @@ private fun CustomCameraCaptureScreen(
                         ContextCompat.getMainExecutor(context),
                         object : ImageCapture.OnImageSavedCallback {
                             override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                                normalizeCameraCaptureOrientation(outFile, capturedRotation)
                                 isCapturing = false
                                 val savedUri = Uri.fromFile(outFile)
                                 onCapturePhoto(outFile, savedUri)
@@ -1740,6 +1809,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
     var scanFiveAngles by remember { mutableStateOf(initial.scanFiveAngles) }
     var scanAngles by remember { mutableStateOf(initial.scanAngles) }
     var dontSaveIfNoRedaction by remember { mutableStateOf(initial.dontSaveIfNoRedaction) }
+    var dontSaveScreenshotIfNoRedaction by remember { mutableStateOf(initial.dontSaveScreenshotIfNoRedaction) }
     var boundingBoxScale by remember { mutableFloatStateOf(initial.boundingBoxScale) }
     var screenshotReductionPercent by remember { mutableIntStateOf(initial.screenshotReductionPercent) }
     var accessibilityTriggerMode by remember { mutableStateOf(initial.accessibilityTriggerMode) }
@@ -1846,7 +1916,11 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                 reducedCapture.recycle()
             }
             previewBitmap = replacePreviewBitmap(previewBitmap, displayCapture)
-            summaryResultText = "${captured.filteredWordsCount} Words have been filtered (Screen Capture)"
+            summaryResultText = if (dontSaveScreenshotIfNoRedaction && captured.filteredWordsCount == 0) {
+                "0 Words have been filtered (Screenshot not saved)"
+            } else {
+                "${captured.filteredWordsCount} Words have been filtered (Screen Capture)"
+            }
             if (!captured.bitmap.isRecycled) {
                 captured.bitmap.recycle()
             }
@@ -1868,6 +1942,158 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         ),
         label = "drawer_slide_offset"
     )
+
+    fun persistCurrent(
+        l1: String = letters1,
+        e1: Boolean = ends1,
+        s1: Boolean = starts1,
+        c1: Boolean = contains1,
+        m1: String = mode1,
+        col1: String = color1,
+        l2: String = letters2,
+        e2: Boolean = ends2,
+        s2: Boolean = starts2,
+        c2: Boolean = contains2,
+        m2: String = mode2,
+        col2: String = color2,
+        dim: Int = maxDimension,
+        pdfRes: Int = pdfImageResolution,
+        autoDel: Boolean = autoDeleteOriginal,
+        fiveAngles: Boolean = scanFiveAngles,
+        angles: List<Int> = scanAngles,
+        skipSaveIfZero: Boolean = dontSaveIfNoRedaction,
+        skipScreenshotIfZero: Boolean = dontSaveScreenshotIfNoRedaction,
+        boxScale: Float = boundingBoxScale,
+        screenshotReduction: Int = screenshotReductionPercent,
+        triggerMode: String = accessibilityTriggerMode,
+        separateRoles: Boolean = separateThreeRoleCount,
+        history: List<String> = historyFileNames
+    ) {
+        savePrefs(
+            context = context,
+            f1 = FilterConfig(l1, e1, s1, c1, m1, col1),
+            f2 = FilterConfig(l2, e2, s2, c2, m2, col2),
+            maxDimension = dim,
+            pdfImageResolution = pdfRes,
+            autoDeleteOriginal = autoDel,
+            scanFiveAngles = fiveAngles,
+            scanAngles = angles,
+            dontSaveIfNoRedaction = skipSaveIfZero,
+            dontSaveScreenshotIfNoRedaction = skipScreenshotIfZero,
+            boundingBoxScale = boxScale,
+            screenshotReductionPercent = screenshotReduction,
+            accessibilityTriggerMode = triggerMode,
+            separateThreeRoleCount = separateRoles,
+            historyFileNames = history
+        )
+    }
+
+    fun currentSavedSettingsSnapshot(): SavedSettings = SavedSettings(
+        f1 = FilterConfig(letters1, ends1, starts1, contains1, mode1, color1),
+        f2 = FilterConfig(letters2, ends2, starts2, contains2, mode2, color2),
+        maxDimension = maxDimension,
+        pdfImageResolution = pdfImageResolution,
+        autoDeleteOriginal = autoDeleteOriginal,
+        scanFiveAngles = scanFiveAngles,
+        scanAngles = scanAngles,
+        dontSaveIfNoRedaction = dontSaveIfNoRedaction,
+        dontSaveScreenshotIfNoRedaction = dontSaveScreenshotIfNoRedaction,
+        boundingBoxScale = boundingBoxScale,
+        screenshotReductionPercent = screenshotReductionPercent,
+        accessibilityTriggerMode = accessibilityTriggerMode,
+        separateThreeRoleCount = separateThreeRoleCount,
+        historyFileNames = historyFileNames
+    )
+
+    val exportSettingsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch(Dispatchers.IO) {
+            try {
+                val json = exportSettingsToJson(currentSavedSettingsSnapshot())
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(json.toByteArray(Charsets.UTF_8))
+                }
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, "Settings exported", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, "Export failed: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    val importSettingsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch(Dispatchers.IO) {
+            try {
+                val raw = context.contentResolver.openInputStream(uri)?.use { input ->
+                    input.bufferedReader(Charsets.UTF_8).readText()
+                } ?: throw IllegalStateException("Empty file")
+                val imported = importSettingsFromJson(raw, currentSavedSettingsSnapshot())
+                withContext(Dispatchers.Main) {
+                    letters1 = imported.f1.letters
+                    ends1 = imported.f1.endsWith
+                    starts1 = imported.f1.startsWith
+                    contains1 = imported.f1.contains
+                    mode1 = imported.f1.mode
+                    color1 = imported.f1.colorName
+                    letters2 = imported.f2.letters
+                    ends2 = imported.f2.endsWith
+                    starts2 = imported.f2.startsWith
+                    contains2 = imported.f2.contains
+                    mode2 = imported.f2.mode
+                    color2 = imported.f2.colorName
+                    maxDimension = imported.maxDimension
+                    pdfImageResolution = imported.pdfImageResolution
+                    autoDeleteOriginal = imported.autoDeleteOriginal
+                    scanFiveAngles = imported.scanFiveAngles
+                    scanAngles = imported.scanAngles
+                    dontSaveIfNoRedaction = imported.dontSaveIfNoRedaction
+                    dontSaveScreenshotIfNoRedaction = imported.dontSaveScreenshotIfNoRedaction
+                    boundingBoxScale = imported.boundingBoxScale
+                    screenshotReductionPercent = imported.screenshotReductionPercent
+                    accessibilityTriggerMode = imported.accessibilityTriggerMode
+                    separateThreeRoleCount = imported.separateThreeRoleCount
+                    persistCurrent(
+                        l1 = imported.f1.letters,
+                        e1 = imported.f1.endsWith,
+                        s1 = imported.f1.startsWith,
+                        c1 = imported.f1.contains,
+                        m1 = imported.f1.mode,
+                        col1 = imported.f1.colorName,
+                        l2 = imported.f2.letters,
+                        e2 = imported.f2.endsWith,
+                        s2 = imported.f2.startsWith,
+                        c2 = imported.f2.contains,
+                        m2 = imported.f2.mode,
+                        col2 = imported.f2.colorName,
+                        dim = imported.maxDimension,
+                        pdfRes = imported.pdfImageResolution,
+                        autoDel = imported.autoDeleteOriginal,
+                        fiveAngles = imported.scanFiveAngles,
+                        angles = imported.scanAngles,
+                        skipSaveIfZero = imported.dontSaveIfNoRedaction,
+                        skipScreenshotIfZero = imported.dontSaveScreenshotIfNoRedaction,
+                        boxScale = imported.boundingBoxScale,
+                        screenshotReduction = imported.screenshotReductionPercent,
+                        triggerMode = imported.accessibilityTriggerMode,
+                        separateRoles = imported.separateThreeRoleCount
+                    )
+                    Toast.makeText(context, "Settings imported", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(context, "Import failed: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
 
     val deletePermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
@@ -1904,49 +2130,6 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         SelectionSource.CAMERA_QUEUE -> stagedCameraShots.size
         SelectionSource.DOCUMENT -> docPageCount
         SelectionSource.NONE -> 0
-    }
-
-    fun persistCurrent(
-        l1: String = letters1,
-        e1: Boolean = ends1,
-        s1: Boolean = starts1,
-        c1: Boolean = contains1,
-        m1: String = mode1,
-        col1: String = color1,
-        l2: String = letters2,
-        e2: Boolean = ends2,
-        s2: Boolean = starts2,
-        c2: Boolean = contains2,
-        m2: String = mode2,
-        col2: String = color2,
-        dim: Int = maxDimension,
-        pdfRes: Int = pdfImageResolution,
-        autoDel: Boolean = autoDeleteOriginal,
-        fiveAngles: Boolean = scanFiveAngles,
-        angles: List<Int> = scanAngles,
-        skipSaveIfZero: Boolean = dontSaveIfNoRedaction,
-        boxScale: Float = boundingBoxScale,
-        screenshotReduction: Int = screenshotReductionPercent,
-        triggerMode: String = accessibilityTriggerMode,
-        separateRoles: Boolean = separateThreeRoleCount,
-        history: List<String> = historyFileNames
-    ) {
-        savePrefs(
-            context = context,
-            f1 = FilterConfig(l1, e1, s1, c1, m1, col1),
-            f2 = FilterConfig(l2, e2, s2, c2, m2, col2),
-            maxDimension = dim,
-            pdfImageResolution = pdfRes,
-            autoDeleteOriginal = autoDel,
-            scanFiveAngles = fiveAngles,
-            scanAngles = angles,
-            dontSaveIfNoRedaction = skipSaveIfZero,
-            boundingBoxScale = boxScale,
-            screenshotReductionPercent = screenshotReduction,
-            accessibilityTriggerMode = triggerMode,
-            separateThreeRoleCount = separateRoles,
-            historyFileNames = history
-        )
     }
 
     fun handleGearPressed() {
@@ -2631,6 +2814,31 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                 )
             }
 
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(enabled = !isProcessing) {
+                        val next = !dontSaveScreenshotIfNoRedaction
+                        dontSaveScreenshotIfNoRedaction = next
+                        persistCurrent(skipScreenshotIfZero = next)
+                    },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Checkbox(
+                    checked = dontSaveScreenshotIfNoRedaction,
+                    enabled = !isProcessing,
+                    onCheckedChange = { checked ->
+                        dontSaveScreenshotIfNoRedaction = checked
+                        persistCurrent(skipScreenshotIfZero = checked)
+                    }
+                )
+                Text(
+                    text = "Don't Save Screenshot If there's nothing to redact",
+                    color = androidx.compose.ui.graphics.Color.White,
+                    fontSize = 14.sp
+                )
+            }
+
             if (summaryResultText.isNotEmpty()) {
                 Text(
                     text = summaryResultText,
@@ -2731,6 +2939,28 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                     shape = RoundedCornerShape(12.dp)
                 ) {
                     Text("Accessibility Button Setup")
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = { exportSettingsLauncher.launch("textredactor_settings.json") },
+                        enabled = !isProcessing,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Export Settings", fontSize = 12.sp, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { importSettingsLauncher.launch(arrayOf("application/json", "text/*")) },
+                        enabled = !isProcessing,
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text("Import Settings", fontSize = 12.sp, maxLines = 1)
+                    }
                 }
 
                 OutlinedButton(
