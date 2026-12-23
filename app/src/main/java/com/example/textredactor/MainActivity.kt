@@ -2252,4 +2252,495 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
             }
 
             if (totalSelectedItems > 1) {
-                Row(modifier = Modifier.fillMax
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(
+                        onClick = {
+                            if (currentIndex > 0) {
+                                val targetIdx = currentIndex - 1; currentIndex = targetIdx
+                                scope.launch(Dispatchers.IO) {
+                                    val bmp = when (selectionSource) {
+                                        SelectionSource.IMAGES, SelectionSource.FOLDER_IMAGES -> loadSafeScaledBitmap(context, selectedUris[targetIdx], maxDimension)
+                                        SelectionSource.CAMERA_QUEUE -> loadSafeScaledBitmap(context, stagedCameraShots[targetIdx].uri, maxDimension)
+                                        SelectionSource.DOCUMENT -> selectedDocUri?.let { renderDocumentPageBitmap(context, it, targetIdx, maxDimension) }
+                                        SelectionSource.NONE -> null
+                                    }
+                                    withContext(Dispatchers.Main) { if (bmp != null) previewBitmap = replacePreviewBitmap(previewBitmap, bmp) }
+                                }
+                            }
+                        },
+                        enabled = currentIndex > 0 && !isProcessing
+                    ) { Text("< Prev") }
+                    Text("${currentIndex + 1} / $totalSelectedItems", color = androidx.compose.ui.graphics.Color.White, fontWeight = FontWeight.SemiBold)
+                    OutlinedButton(
+                        onClick = {
+                            if (currentIndex < totalSelectedItems - 1) {
+                                val targetIdx = currentIndex + 1; currentIndex = targetIdx
+                                scope.launch(Dispatchers.IO) {
+                                    val bmp = when (selectionSource) {
+                                        SelectionSource.IMAGES, SelectionSource.FOLDER_IMAGES -> loadSafeScaledBitmap(context, selectedUris[targetIdx], maxDimension)
+                                        SelectionSource.CAMERA_QUEUE -> loadSafeScaledBitmap(context, stagedCameraShots[targetIdx].uri, maxDimension)
+                                        SelectionSource.DOCUMENT -> selectedDocUri?.let { renderDocumentPageBitmap(context, it, targetIdx, maxDimension) }
+                                        SelectionSource.NONE -> null
+                                    }
+                                    withContext(Dispatchers.Main) { if (bmp != null) previewBitmap = replacePreviewBitmap(previewBitmap, bmp) }
+                                }
+                            }
+                        },
+                        enabled = currentIndex < totalSelectedItems - 1 && !isProcessing
+                    ) { Text("Next >") }
+                }
+            }
+
+            Button(onClick = { startRedactionBatch() }, enabled = !isProcessing && totalSelectedItems > 0, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+                Text(if (isProcessing) "Processing..." else "Redact ($totalSelectedItems)")
+            }
+
+            Row(modifier = Modifier.fillMaxWidth().clickable(enabled = !isProcessing) { val next = !autoDeleteOriginal; autoDeleteOriginal = next; persistCurrent(autoDel = next) }, verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = autoDeleteOriginal, enabled = !isProcessing, onCheckedChange = { autoDeleteOriginal = it; persistCurrent(autoDel = it) })
+                Text("Auto Delete Original Media", color = androidx.compose.ui.graphics.Color.White, fontSize = 14.sp)
+            }
+
+            Row(modifier = Modifier.fillMaxWidth().clickable(enabled = !isProcessing) { val next = !dontSaveIfNoRedaction; dontSaveIfNoRedaction = next; persistCurrent(skipSaveIfZero = next) }, verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = dontSaveIfNoRedaction, enabled = !isProcessing, onCheckedChange = { dontSaveIfNoRedaction = it; persistCurrent(skipSaveIfZero = it) })
+                Text("Don't Save The Image If No Redaction", color = androidx.compose.ui.graphics.Color.White, fontSize = 14.sp)
+            }
+
+            Row(modifier = Modifier.fillMaxWidth().clickable(enabled = !isProcessing) { val next = !extractTextInfoOnRedacted; extractTextInfoOnRedacted = next; persistCurrent(extractInfo = next) }, verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = extractTextInfoOnRedacted, enabled = !isProcessing, onCheckedChange = { extractTextInfoOnRedacted = it; persistCurrent(extractInfo = it) })
+                Text("Extract text Info on the redacted image/screenshot", color = androidx.compose.ui.graphics.Color.White, fontSize = 14.sp)
+            }
+
+            OutlinedButton(
+                onClick = { showSensitiveWordsDialog = true },
+                enabled = !isProcessing,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text("Sensitive Words List (${sensitiveWords.size}/$MAX_SENSITIVE_WORDS)")
+            }
+
+            if (summaryResultText.isNotEmpty()) {
+                Text(summaryResultText, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = androidx.compose.ui.graphics.Color.White)
+            }
+
+            ScanFromDifferentAnglesSection(
+                enabled = !isProcessing,
+                checked = scanFiveAngles,
+                angles = scanAngles,
+                onToggleChecked = { scanFiveAngles = it; persistCurrent(fiveAngles = it) },
+                onAddAngle = { angle -> val next = (scanAngles + angle).take(MAX_CUSTOM_ANGLES); scanAngles = next; persistCurrent(angles = next) },
+                onRemoveAngle = { idx -> if (scanAngles.size > 1 && idx in scanAngles.indices) { val next = scanAngles.filterIndexed { i, _ -> i != idx }; scanAngles = next; persistCurrent(angles = next) } }
+            )
+        }
+
+        AnimatedVisibility(visible = isDrawerOpen, enter = fadeIn(tween(180)), exit = fadeOut(tween(180))) {
+            Box(modifier = Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.55f)).clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { hideTargetLetters = true; showAdvanceSettings = false; isDrawerOpen = false })
+        }
+
+        Surface(
+            modifier = Modifier.align(Alignment.CenterStart).fillMaxHeight().fillMaxWidth(0.84f).onSizeChanged { drawerWidthPx = it.width }.offset { animatedDrawerOffsetX }.clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {},
+            color = androidx.compose.ui.graphics.Color(0xFF151820),
+            tonalElevation = 8.dp
+        ) {
+            Column(modifier = Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                GearIconButton(onClick = { showAdvanceSettings = !showAdvanceSettings; if (!showAdvanceSettings) hideTargetLetters = true }, enabled = true)
+                Button(onClick = { hideTargetLetters = true; showAdvanceSettings = false; isDrawerOpen = false }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) { Text("Home") }
+                OutlinedButton(onClick = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) { Text("Accessibility Button Setup") }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { exportSettingsLauncher.launch("textredactor_settings.json") }, enabled = !isProcessing, modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)) { Text("Export Settings", fontSize = 12.sp, maxLines = 1) }
+                    OutlinedButton(onClick = { importSettingsLauncher.launch(arrayOf("application/json", "text/*")) }, enabled = !isProcessing, modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)) { Text("Import Settings", fontSize = 12.sp, maxLines = 1) }
+                }
+                OutlinedButton(onClick = { val next = PDF_RESOLUTION_PRESETS[(PDF_RESOLUTION_PRESETS.indexOf(pdfImageResolution) + 1) % PDF_RESOLUTION_PRESETS.size]; pdfImageResolution = next; persistCurrent(pdfRes = next) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) { Text("Image Resolution: $pdfImageResolution") }
+                OutlinedButton(onClick = { val next = DIMENSION_PRESETS[(DIMENSION_PRESETS.indexOf(maxDimension) + 1) % DIMENSION_PRESETS.size]; maxDimension = next; persistCurrent(dim = next) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) { Text("ChangeMaxDimension: $maxDimension") }
+                ScreenshotResolutionRow(screenshotReductionPercent) {
+                    val next = SCREENSHOT_REDUCTION_PERCENT_PRESETS[(SCREENSHOT_REDUCTION_PERCENT_PRESETS.indexOf(screenshotReductionPercent) + 1) % SCREENSHOT_REDUCTION_PERCENT_PRESETS.size]
+                    screenshotReductionPercent = next; persistCurrent(screenshotReduction = next)
+                }
+
+                if (showAdvanceSettings) {
+                    Surface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), color = androidx.compose.ui.graphics.Color(0xFF1B1F29)) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text("Show words", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = androidx.compose.ui.graphics.Color.White)
+                                EyeIconButton(hideTargetLetters) { hideTargetLetters = !hideTargetLetters }
+                            }
+                            FilterEditorSection("Target 1", letters1, hideTargetLetters, { letters1 = it; persistCurrent(l1 = it) }, ends1, starts1, contains1,
+                                { val e = !ends1; val c = if (e) false else contains1; ends1 = e; contains1 = c; persistCurrent(e1 = e, c1 = c) },
+                                { val s = !starts1; val c = if (s) false else contains1; starts1 = s; contains1 = c; persistCurrent(s1 = s, c1 = c) },
+                                { val c = !contains1; val e = if (c) false else ends1; val s = if (c) false else starts1; contains1 = c; ends1 = e; starts1 = s; persistCurrent(e1 = e, s1 = s, c1 = c) },
+                                mode1, { mode1 = it; persistCurrent(m1 = it) }, { activeColorDialogTarget = 1 }
+                            )
+                            HorizontalDivider(color = androidx.compose.ui.graphics.Color(0xFF2D3340))
+                            FilterEditorSection("Target 2", letters2, hideTargetLetters, { letters2 = it; persistCurrent(l2 = it) }, ends2, starts2, contains2,
+                                { val e = !ends2; val c = if (e) false else contains2; ends2 = e; contains2 = c; persistCurrent(e2 = e, c2 = c) },
+                                { val s = !starts2; val c = if (s) false else contains2; starts2 = s; contains2 = c; persistCurrent(s2 = s, c2 = c) },
+                                { val c = !contains2; val e = if (c) false else ends2; val s = if (c) false else starts2; contains2 = c; ends2 = e; starts2 = s; persistCurrent(e2 = e, s2 = s, c2 = c) },
+                                mode2, { mode2 = it; persistCurrent(m2 = it) }, { activeColorDialogTarget = 2 }
+                            )
+                            HorizontalDivider(color = androidx.compose.ui.graphics.Color(0xFF2D3340))
+                            BoundingBoxSizeSliderControl(boundingBoxScale, BOUNDING_BOX_SCALE_STEPS) { boundingBoxScale = it; persistCurrent(boxScale = it) }
+                            HorizontalDivider(color = androidx.compose.ui.graphics.Color(0xFF2D3340))
+                            AccessibilityTriggerModeSelector(accessibilityTriggerMode) { accessibilityTriggerMode = it; persistCurrent(triggerMode = it) }
+                            Row(modifier = Modifier.fillMaxWidth().clickable { val next = !separateThreeRoleCount; separateThreeRoleCount = next; persistCurrent(separateRoles = next) }, verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = separateThreeRoleCount, onCheckedChange = { separateThreeRoleCount = it; persistCurrent(separateRoles = it) })
+                                Text("Separate The 3 Role Count", color = androidx.compose.ui.graphics.Color.White, fontSize = 14.sp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun isPdfUri(context: Context, uri: Uri): Boolean {
+    val mime = context.contentResolver.getType(uri)?.lowercase().orEmpty()
+    return mime.contains("pdf") || uri.toString().lowercase().endsWith(".pdf")
+}
+
+private fun inspectDocumentPageCount(context: Context, uri: Uri): Int =
+    if (isPdfUri(context, uri)) context.contentResolver.openFileDescriptor(uri, "r")?.use { PdfRenderer(it).use { r -> r.pageCount } } ?: 0
+    else PptxSlideCache.getOrLoad(context, uri).size
+
+private fun extractPptxSlides(context: Context, uri: Uri): List<List<String>> {
+    val slideEntries = mutableMapOf<Int, List<String>>()
+    val factory = XmlPullParserFactory.newInstance().apply { isNamespaceAware = true }
+    context.contentResolver.openInputStream(uri)?.use { inputStream ->
+        ZipInputStream(inputStream).use { zip ->
+            var entry = zip.nextEntry
+            while (entry != null) {
+                if (!entry.isDirectory) {
+                    val match = Regex("^ppt/slides/slide(\\d+)\\.xml$").find(entry.name)
+                    if (match != null) {
+                        val slideNum = match.groupValues[1].toIntOrNull() ?: Int.MAX_VALUE
+                        slideEntries[slideNum] = parseSlideParagraphs(factory, readZipEntryBytes(zip))
+                    }
+                }
+                zip.closeEntry(); entry = zip.nextEntry
+            }
+        }
+    }
+    return slideEntries.toSortedMap().values.toList()
+}
+
+private fun readZipEntryBytes(zip: ZipInputStream): ByteArray {
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(4096)
+    var len = zip.read(buf)
+    while (len != -1) { out.write(buf, 0, len); len = zip.read(buf) }
+    return out.toByteArray()
+}
+
+private fun parseSlideParagraphs(factory: XmlPullParserFactory, xmlBytes: ByteArray): List<String> {
+    val parser = factory.newPullParser().apply { setInput(xmlBytes.inputStream(), "UTF-8") }
+    val paragraphs = mutableListOf<String>()
+    val line = StringBuilder()
+    var event = parser.eventType
+    while (event != XmlPullParser.END_DOCUMENT) {
+        when (event) {
+            XmlPullParser.START_TAG -> if (parser.name == "p") line.clear() else if (parser.name == "t") line.append(parser.nextText())
+            XmlPullParser.END_TAG -> if (parser.name == "p") line.toString().trim().takeIf { it.isNotEmpty() }?.let { paragraphs.add(it) }
+        }
+        event = parser.next()
+    }
+    return paragraphs
+}
+
+private fun renderDocumentPageBitmap(context: Context, uri: Uri, pageIndex: Int, targetDimension: Int): Bitmap? =
+    if (isPdfUri(context, uri)) renderPdfPage(context, uri, pageIndex, targetDimension)
+    else PptxSlideCache.getOrLoad(context, uri).getOrNull(pageIndex)?.let { renderSlideToBitmap(it, pageIndex + 1, targetDimension) }
+
+private fun renderPdfPage(context: Context, uri: Uri, pageIndex: Int, targetDimension: Int): Bitmap? {
+    val pfd: ParcelFileDescriptor = context.contentResolver.openFileDescriptor(uri, "r") ?: return null
+    pfd.use { descriptor ->
+        PdfRenderer(descriptor).use { renderer ->
+            if (pageIndex !in 0 until renderer.pageCount) return null
+            renderer.openPage(pageIndex).use { page ->
+                val scale = targetDimension.toFloat() / maxOf(page.width, page.height).coerceAtLeast(1)
+                val bmp = Bitmap.createBitmap((page.width * scale).toInt().coerceAtLeast(1), (page.height * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+                bmp.eraseColor(Color.WHITE)
+                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                return bmp
+            }
+        }
+    }
+}
+
+private fun renderSlideToBitmap(lines: List<String>, slideNumber: Int, targetDimension: Int): Bitmap {
+    val width = targetDimension
+    val height = (targetDimension * 9f / 16f).toInt().coerceAtLeast(540)
+    val scaleFactor = targetDimension / 1600f
+    val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bmp).apply { drawColor(Color.WHITE) }
+    val headerPaint = Paint().apply { color = Color.DKGRAY; textSize = 28f * scaleFactor; isAntiAlias = true }
+    val textPaint = Paint().apply { color = Color.BLACK; textSize = 38f * scaleFactor; isAntiAlias = true }
+    val margin = 48f * scaleFactor
+    canvas.drawText("Slide $slideNumber", margin, 56f * scaleFactor, headerPaint)
+    var y = 120f * scaleFactor
+    val maxWidth = width - margin * 2f
+    for (line in lines) {
+        if (y > height - margin) break
+        var start = 0
+        while (start < line.length && y <= height - margin) {
+            val count = textPaint.breakText(line, start, line.length, true, maxWidth, null)
+            if (count <= 0) break
+            canvas.drawText(line, start, start + count, margin, y, textPaint)
+            y += 52f * scaleFactor; start += count
+        }
+        y += 14f * scaleFactor
+    }
+    return bmp
+}
+
+private fun expandRectScaled(rect: Rect, boundsWidth: Int, boundsHeight: Int, scaleFactor: Float): Rect {
+    val cx = rect.exactCenterX(); val cy = rect.exactCenterY()
+    val halfW = rect.width() * scaleFactor * 0.5f; val halfH = rect.height() * scaleFactor * 0.5f
+    return Rect((cx - halfW).toInt().coerceIn(0, boundsWidth), (cy - halfH).toInt().coerceIn(0, boundsHeight), (cx + halfW).toInt().coerceIn(0, boundsWidth), (cy + halfH).toInt().coerceIn(0, boundsHeight))
+}
+
+private fun isEnglishAlphabet(ch: Char?): Boolean = ch != null && (ch in 'a'..'z' || ch in 'A'..'Z')
+
+private fun buildLineCharEntries(line: Text.Line): List<CharEntry> {
+    val entries = mutableListOf<CharEntry>()
+    val elements = line.elements
+    for (elemIdx in elements.indices) {
+        val element = elements[elemIdx]
+        val rawText = element.text
+        if (rawText.isEmpty()) continue
+        val symbols = element.symbols
+        val elemBox = element.boundingBox
+        for (i in rawText.indices) {
+            val c = rawText[i]
+            val box = if (symbols.size == rawText.length) symbols[i].boundingBox ?: estimateCharBox(elemBox, i, rawText.length) else estimateCharBox(elemBox, i, rawText.length)
+            entries.add(CharEntry(c, c.lowercaseChar(), box))
+        }
+        if (elemIdx < elements.lastIndex) entries.add(CharEntry(' ', ' ', null))
+    }
+    return entries
+}
+
+private fun estimateCharBox(elemBox: Rect?, index: Int, totalLength: Int): Rect? {
+    if (elemBox == null || totalLength <= 0) return null
+    val charWidth = elemBox.width().toFloat() / totalLength.toFloat()
+    val left = (elemBox.left + index * charWidth).toInt()
+    return Rect(left, elemBox.top, (elemBox.left + (index + 1) * charWidth).toInt().coerceAtLeast(left + 1), elemBox.bottom)
+}
+
+private fun expandSpanToAlphabetWord(entries: List<CharEntry>, span: IntRange): IntRange {
+    var start = span.first
+    while (start > 0 && (isEnglishAlphabet(entries[start - 1].ch) || entries[start - 1].ch.isWhitespace())) start--
+    while (start <= span.last && entries[start].ch.isWhitespace()) start++
+    var end = span.last
+    while (end < entries.lastIndex && (isEnglishAlphabet(entries[end + 1].ch) || entries[end + 1].ch.isWhitespace())) end++
+    while (end >= start && entries[end].ch.isWhitespace()) end--
+    return start..end
+}
+
+private fun findMatchedSpansInEntries(
+    entries: List<CharEntry>,
+    filter: FilterConfig,
+    sensitiveWords: List<String> = emptyList()
+): List<IntRange> {
+    val query = filter.letters.trim().lowercase()
+    if (entries.isEmpty() || query.isEmpty()) return emptyList()
+    val wordTokens = mutableListOf<List<IndexedChar>>()
+    val current = mutableListOf<IndexedChar>()
+    for (i in entries.indices) {
+        if (entries[i].ch.isWhitespace()) { if (current.isNotEmpty()) { wordTokens.add(current.toList()); current.clear() } }
+        else current.add(IndexedChar(i, entries[i].lowerCh))
+    }
+    if (current.isNotEmpty()) wordTokens.add(current.toList())
+    val spans = mutableListOf<IntRange>()
+    fun addSpan(s: Int, e: Int) { val r = s..e; if (spans.none { it == r }) spans.add(r) }
+    for (token in wordTokens) {
+        if (token.size < query.length) continue
+        val wordText = buildString(token.size) { for (c in token) append(c.lowerCh) }
+        if (filter.contains) {
+            var from = 0
+            while (from <= wordText.length - query.length) { val idx = wordText.indexOf(query, from); if (idx == -1) break; addSpan(token[idx].entryIndex, token[idx + query.length - 1].entryIndex); from = idx + 1 }
+            continue
+        }
+        if (filter.startsWith) {
+            var from = 0
+            while (from <= wordText.length - query.length) {
+                val idx = wordText.indexOf(query, from); if (idx == -1) break
+                val prevChar = if (idx > 0) wordText[idx - 1] else null
+                val isBoundary = !isEnglishAlphabet(prevChar)
+                val isSensitiveWordStart = sensitiveWords.any { sw ->
+                    sw.startsWith(query) && wordText.startsWith(sw, startIndex = idx)
+                }
+                if (isBoundary || isSensitiveWordStart) {
+                    addSpan(token[idx].entryIndex, token[idx + query.length - 1].entryIndex)
+                }
+                from = idx + 1
+            }
+        }
+        if (filter.endsWith) {
+            val lastChar = query.last(); var from = 0
+            while (from <= wordText.length - query.length) {
+                val idx = wordText.indexOf(query, from); if (idx == -1) break
+                var endIdx = idx + query.length
+                while (endIdx < wordText.length && wordText[endIdx] == lastChar) endIdx++
+                val nextChar = wordText.getOrNull(endIdx)
+                val isBoundary = !isEnglishAlphabet(nextChar)
+                val isSensitiveWordEnd = sensitiveWords.any { sw ->
+                    if (!sw.endsWith(query)) return@any false
+                    val swStart = endIdx - sw.length
+                    swStart >= 0 && wordText.startsWith(sw, startIndex = swStart)
+                }
+                if (isBoundary || isSensitiveWordEnd) {
+                    addSpan(token[idx].entryIndex, token[endIdx - 1].entryIndex)
+                }
+                from = idx + 1
+            }
+        }
+    }
+    return spans
+}
+
+private fun rotateBitmapForScan(source: Bitmap, angleDegrees: Float): Pair<Bitmap, Matrix> {
+    val forward = Matrix().apply { postRotate(angleDegrees, source.width / 2f, source.height / 2f) }
+    val bounds = RectF(0f, 0f, source.width.toFloat(), source.height.toFloat()).also { forward.mapRect(it) }
+    forward.postTranslate(-bounds.left, -bounds.top)
+    val rotated = Bitmap.createBitmap(bounds.width().roundToInt().coerceAtLeast(1), bounds.height().roundToInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+    Canvas(rotated).apply { drawColor(Color.WHITE); drawBitmap(source, forward, null) }
+    val inverse = Matrix().also { forward.invert(it) }
+    return rotated to inverse
+}
+
+private fun mapRectToSourceSpace(rect: Rect, inverseMatrix: Matrix, sourceWidth: Int, sourceHeight: Int): Rect {
+    val pts = floatArrayOf(rect.left.toFloat(), rect.top.toFloat(), rect.right.toFloat(), rect.top.toFloat(), rect.right.toFloat(), rect.bottom.toFloat(), rect.left.toFloat(), rect.bottom.toFloat())
+    inverseMatrix.mapPoints(pts)
+    var minX = Float.POSITIVE_INFINITY; var minY = Float.POSITIVE_INFINITY; var maxX = Float.NEGATIVE_INFINITY; var maxY = Float.NEGATIVE_INFINITY
+    var i = 0
+    while (i < pts.size) { minX = minOf(minX, pts[i]); minY = minOf(minY, pts[i + 1]); maxX = maxOf(maxX, pts[i]); maxY = maxOf(maxY, pts[i + 1]); i += 2 }
+    return Rect(minX.toInt().coerceIn(0, sourceWidth), minY.toInt().coerceIn(0, sourceHeight), maxX.toInt().coerceIn(0, sourceWidth), maxY.toInt().coerceIn(0, sourceHeight))
+}
+
+private fun entrySpanToRect(
+    entries: List<CharEntry>,
+    span: IntRange,
+    inverseMatrix: Matrix,
+    sourceWidth: Int,
+    sourceHeight: Int,
+    scaleFactor: Float,
+    isEndsWith: Boolean = false
+): Rect? {
+    var merged: Rect? = null
+    for (idx in span) if (idx in entries.indices) entries[idx].box?.let { merged = merged?.apply { union(it) } ?: Rect(it) }
+    val mapped = merged?.let { mapRectToSourceSpace(it, inverseMatrix, sourceWidth, sourceHeight) } ?: return null
+    val expanded = expandRectScaled(mapped, sourceWidth, sourceHeight, scaleFactor)
+    val rightPadRatio = if (isEndsWith) 0.85f else 0.45f
+    val extraRightPad = maxOf(6, (expanded.height() * rightPadRatio).toInt())
+    expanded.right = (expanded.right + extraRightPad).coerceAtMost(sourceWidth)
+    return expanded
+}
+
+private fun collectMatchesForAngle(
+    recognizer: TextRecognizer,
+    angleBitmap: Bitmap,
+    inverseMatrix: Matrix,
+    sourceWidth: Int,
+    sourceHeight: Int,
+    filters: List<FilterConfig>,
+    boundingBoxScale: Float,
+    sensitiveWords: List<String> = emptyList()
+): Pair<List<ColoredRect>, RedactionBreakdown> {
+    val visionText = Tasks.await(recognizer.process(InputImage.fromBitmap(angleBitmap, 0)))
+    val rects = mutableListOf<ColoredRect>()
+    var starts = 0; var ends = 0; var contains = 0
+    for (block in visionText.textBlocks) for (line in block.lines) {
+        val entries = buildLineCharEntries(line)
+        if (entries.isEmpty()) continue
+        for (filter in filters) {
+            val matched = findMatchedSpansInEntries(entries, filter, sensitiveWords)
+            if (matched.isEmpty()) continue
+            val colorInt = colorNameToAndroidColor(filter.colorName)
+            val targets = if (filter.mode == MODE_SAL) matched.map { expandSpanToAlphabetWord(entries, it) }.distinct() else matched
+            for (span in targets) entrySpanToRect(
+                entries = entries,
+                span = span,
+                inverseMatrix = inverseMatrix,
+                sourceWidth = sourceWidth,
+                sourceHeight = sourceHeight,
+                scaleFactor = boundingBoxScale,
+                isEndsWith = filter.endsWith
+            )?.let { rect ->
+                rects.add(ColoredRect(rect, colorInt))
+                when { filter.contains -> contains++; filter.startsWith -> starts++; filter.endsWith -> ends++ }
+            }
+        }
+    }
+    return rects to RedactionBreakdown(starts, ends, contains)
+}
+
+fun redactBitmapWithBreakdown(
+    recognizer: TextRecognizer,
+    source: Bitmap,
+    filters: List<FilterConfig>,
+    boundingBoxScale: Float = 2f,
+    scanFiveAngles: Boolean = false,
+    scanAnglesEnabled: Boolean = scanFiveAngles,
+    scanAngles: List<Int> = DEFAULT_SCAN_ANGLES,
+    sensitiveWords: List<String> = emptyList()
+): Pair<Bitmap, RedactionBreakdown> {
+    val resultBitmap = source.copy(Bitmap.Config.ARGB_8888, true)
+    val canvas = Canvas(resultBitmap)
+    val paint = Paint().apply { style = Paint.Style.FILL; isAntiAlias = false }
+    val anglesToScan = if (scanAnglesEnabled) scanAngles.map { it.toFloat() }.ifEmpty { listOf(0f) } else listOf(0f)
+    val allRects = mutableListOf<ColoredRect>()
+    var totalStarts = 0; var totalEnds = 0; var totalContains = 0
+    var enhanced: Bitmap? = null
+    var dimBoosted: Bitmap? = null
+    try {
+        enhanced = createOcrEnhancedBitmap(source)
+        dimBoosted = createDimmedWhiteOnBlackBoostBitmap(source)
+        for (angle in anglesToScan) {
+            if (angle == 0f) {
+                val (rects, b) = collectMatchesForAngle(recognizer, enhanced, Matrix(), resultBitmap.width, resultBitmap.height, filters, boundingBoxScale, sensitiveWords)
+                allRects.addAll(rects); totalStarts += b.startsWithCount; totalEnds += b.endsWithCount; totalContains += b.containsCount
+
+                val (dimRects, dimB) = collectMatchesForAngle(recognizer, dimBoosted, Matrix(), resultBitmap.width, resultBitmap.height, filters, boundingBoxScale, sensitiveWords)
+                allRects.addAll(dimRects); totalStarts += dimB.startsWithCount; totalEnds += dimB.endsWithCount; totalContains += dimB.containsCount
+            } else {
+                var rot: Bitmap? = null
+                try {
+                    val (rotated, inv) = rotateBitmapForScan(enhanced, angle); rot = rotated
+                    val (rects, b) = collectMatchesForAngle(recognizer, rot, inv, resultBitmap.width, resultBitmap.height, filters, boundingBoxScale, sensitiveWords)
+                    allRects.addAll(rects); totalStarts += b.startsWithCount; totalEnds += b.endsWithCount; totalContains += b.containsCount
+                } finally { rot?.let { if (!it.isRecycled) it.recycle() } }
+            }
+        }
+    } finally {
+        enhanced?.let { if (!it.isRecycled) it.recycle() }
+        dimBoosted?.let { if (!it.isRecycled) it.recycle() }
+    }
+    for (item in allRects) { paint.color = item.colorInt; canvas.drawRect(item.rect, paint) }
+    return resultBitmap to RedactionBreakdown(totalStarts, totalEnds, totalContains)
+}
+
+private fun loadSafeScaledBitmap(context: Context, uri: Uri, maxDimension: Int): Bitmap {
+    val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, uri)) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE; decoder.isMutableRequired = true
+            val w = info.size.width; val h = info.size.height
+            if (w > maxDimension || h > maxDimension) {
+                val s = maxDimension.toFloat() / maxOf(w.toFloat(), h.toFloat())
+                decoder.setTargetSize((w * s).toInt().coerceAtLeast(1), (h * s).toInt().coerceAtLeast(1))
+            }
+        }
+    } else {
+        @Suppress("DEPRECATION") MediaStore.Images.Media.getBitmap(context.contentResolver, uri)
+    }
+    return raw.copy(Bitmap.Config.ARGB_8888, true)
+}
+
+fun saveImageToPictures(context: Context, filename: String, writeAction: (OutputStream) -> Unit) {
+    val values = ContentValues().apply {
+        put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
+        put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/TextRedactor")
+    }
+    val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("Failed to save image to Gallery")
+    context.contentResolver.openOutputStream(uri)?.use(writeAction)
+}
