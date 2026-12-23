@@ -601,7 +601,7 @@ private fun importSettingsFromJson(jsonText: String, fallback: SavedSettings): S
     )
 }
 
-private fun saveExtractedTextToDocuments(context: Context, baseName: String, words: List<String>) {
+fun saveExtractedTextToDocuments(context: Context, baseName: String, words: List<String>) {
     val cleanBase = baseName.substringBeforeLast('.').replace(Regex("[^A-Za-z0-9._-]"), "_")
     val fileName = "$cleanBase.txt"
     val content = if (words.isEmpty()) "(No words detected)" else words.joinToString(separator = "\n")
@@ -2302,7 +2302,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
 
             Row(modifier = Modifier.fillMaxWidth().clickable(enabled = !isProcessing) { val next = !dontSaveIfNoRedaction; dontSaveIfNoRedaction = next; persistCurrent(skipSaveIfZero = next) }, verticalAlignment = Alignment.CenterVertically) {
                 Checkbox(checked = dontSaveIfNoRedaction, enabled = !isProcessing, onCheckedChange = { dontSaveIfNoRedaction = it; persistCurrent(skipSaveIfZero = it) })
-                Text("Don't Save The Image If No Redaction", color = androidx.compose.ui.graphics.Color.White, fontSize = 14.sp)
+                Text("Don't Save If No Redaction (Photos & Screenshots)", color = androidx.compose.ui.graphics.Color.White, fontSize = 14.sp)
             }
 
             Row(modifier = Modifier.fillMaxWidth().clickable(enabled = !isProcessing) { val next = !extractTextInfoOnRedacted; extractTextInfoOnRedacted = next; persistCurrent(extractInfo = next) }, verticalAlignment = Alignment.CenterVertically) {
