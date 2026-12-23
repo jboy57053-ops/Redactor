@@ -12,6 +12,8 @@ import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.widget.Toast
 import androidx.annotation.RequiresApi
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
@@ -151,27 +153,57 @@ class ScreenRedactorAccessibilityService : AccessibilityService() {
                             source = source,
                             filters = activeFilters,
                             boundingBoxScale = saved.boundingBoxScale,
-                            scanFiveAngles = saved.scanFiveAngles
+                            scanFiveAngles = saved.scanFiveAngles,
+                            scanAnglesEnabled = saved.scanFiveAngles,
+                            scanAngles = saved.scanAngles,
+                            sensitiveWords = saved.sensitiveWords
                         )
                         redactedBitmap = resultBmp
 
-                        val filename = "Redacted_Screen_${System.currentTimeMillis()}.png"
+                        if (saved.dontSaveIfNoRedaction && breakdown.totalCount == 0) {
+                            showToast("No redactions found; screenshot not saved")
+                            return
+                        }
+
+                        val baseName = "Redacted_Screen_${System.currentTimeMillis()}"
+                        val filename = "$baseName.png"
+                        var savedOk = false
                         try {
                             saveImageToPictures(applicationContext, filename) { out ->
                                 redactedBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
                             }
                             appendRedactedHistoryNames(applicationContext, listOf(filename))
+                            savedOk = true
                         } catch (_: Throwable) {
                             // Still show toast even if saving fails
+                        }
+
+                        var txtSaved = false
+                        if (saved.extractTextInfoOnRedacted && savedOk) {
+                            try {
+                                val visionText = Tasks.await(
+                                    recognizer.process(InputImage.fromBitmap(source, 0))
+                                )
+                                val detectedWords = visionText.textBlocks
+                                    .flatMap { b -> b.lines.flatMap { l -> l.text.split(Regex("\\s+")) } }
+                                    .map { it.trim() }
+                                    .filter { it.isNotEmpty() }
+                                    .distinct()
+                                saveExtractedTextToDocuments(applicationContext, baseName, detectedWords)
+                                txtSaved = true
+                            } catch (_: Throwable) {
+                            }
                         }
 
                         val message = if (saved.separateThreeRoleCount) {
                             "Starts with = ${breakdown.startsWithCount}\n" +
                                 "Ends With = ${breakdown.endsWithCount}\n" +
                                 "Contains = ${breakdown.containsCount}\n" +
-                                "Words have been filtered separated on each role"
+                                "Words have been filtered separated on each role" +
+                                if (txtSaved) "\nText info exported" else ""
                         } else {
-                            "[${breakdown.totalCount}] Words have been filtered check your gallary"
+                            "[${breakdown.totalCount}] Words have been filtered check your gallary" +
+                                if (txtSaved) " (.txt saved)" else ""
                         }
                         showToast(message)
                     } catch (t: Throwable) {
