@@ -144,7 +144,8 @@ private const val KEY_AUTO_DELETE_ORIGINAL = "auto_delete_original"
 private const val KEY_SCAN_FIVE_ANGLES = "scan_five_angles"
 private const val KEY_SCAN_ANGLES_LIST = "scan_angles_list"
 private const val KEY_DONT_SAVE_IF_NO_REDACTION = "dont_save_if_no_redaction"
-private const val KEY_DONT_SAVE_SCREENSHOT_IF_NO_REDACTION = "dont_save_screenshot_if_no_redaction"
+private const val KEY_EXTRACT_TEXT_INFO = "extract_text_info_on_redacted"
+private const val KEY_ALPHABET_AUTO_DETECT = "alphabet_auto_detect"
 private const val KEY_BOUNDING_BOX_SCALE = "bounding_box_scale"
 private const val KEY_SCREENSHOT_REDUCTION_PERCENT = "screenshot_reduction_percent"
 private const val KEY_ACCESSIBILITY_TRIGGER_MODE = "accessibility_trigger_mode"
@@ -201,6 +202,39 @@ private object PptxSlideCache {
     }
 }
 
+/**
+ * Optional asset-backed dictionary hook (e.g., assets/english_words.txt).
+ * Note: English is an open lexicon, so no static list can exhaustively include every
+ * inflected, slang, or proper form; this helper safely stays no-op unless an asset is provided.
+ */
+private object EnglishDictionaryHelper {
+    @Volatile
+    private var loaded = false
+
+    @Volatile
+    private var words: Set<String> = emptySet()
+
+    fun ensureLoaded(context: Context) {
+        if (loaded) return
+        synchronized(this) {
+            if (loaded) return
+            val set = HashSet<String>()
+            runCatching {
+                context.assets.open("english_words.txt").bufferedReader(Charsets.UTF_8).useLines { lines ->
+                    lines.forEach { line ->
+                        val cleaned = line.trim().lowercase()
+                        if (cleaned.isNotEmpty()) set.add(cleaned)
+                    }
+                }
+            }
+            words = set
+            loaded = true
+        }
+    }
+
+    fun isKnownWord(token: String): Boolean = words.contains(token.lowercase())
+}
+
 private fun formatScaleLabel(value: Float): String {
     val roundedInt = value.roundToInt()
     return if (abs(value - roundedInt.toFloat()) < 0.0001f) {
@@ -255,7 +289,8 @@ data class SavedSettings(
     val scanFiveAngles: Boolean = false,
     val scanAngles: List<Int> = DEFAULT_SCAN_ANGLES,
     val dontSaveIfNoRedaction: Boolean = false,
-    val dontSaveScreenshotIfNoRedaction: Boolean = false,
+    val extractTextInfoOnRedacted: Boolean = false,
+    val alphabetAutoDetect: Boolean = false,
     val boundingBoxScale: Float = 2f,
     val screenshotReductionPercent: Int = 0,
     val accessibilityTriggerMode: String = ACCESSIBILITY_TRIGGER_DOUBLE_TAP,
@@ -263,12 +298,8 @@ data class SavedSettings(
     val historyFileNames: List<String> = emptyList()
 )
 
-fun shouldSkipSavingScreenshotOnZeroRedaction(context: Context): Boolean {
-    return loadSavedPrefs(context).dontSaveScreenshotIfNoRedaction
-}
-
-fun shouldSaveScreenshot(context: Context, filteredWordsCount: Int): Boolean {
-    return !shouldSkipSavingScreenshotOnZeroRedaction(context) || filteredWordsCount > 0
+fun shouldExtractTextInfoOnRedacted(context: Context): Boolean {
+    return loadSavedPrefs(context).extractTextInfoOnRedacted
 }
 
 fun buildActiveFilters(saved: SavedSettings): List<FilterConfig> {
@@ -382,7 +413,8 @@ fun loadSavedPrefs(context: Context): SavedSettings {
     val scanFiveAngles = prefs.getBoolean(KEY_SCAN_FIVE_ANGLES, false)
     val scanAngles = decodeAngles(prefs.getString(KEY_SCAN_ANGLES_LIST, null))
     val dontSaveIfNoRedaction = prefs.getBoolean(KEY_DONT_SAVE_IF_NO_REDACTION, false)
-    val dontSaveScreenshotIfNoRedaction = prefs.getBoolean(KEY_DONT_SAVE_SCREENSHOT_IF_NO_REDACTION, false)
+    val extractTextInfo = prefs.getBoolean(KEY_EXTRACT_TEXT_INFO, false)
+    val alphabetAutoDetect = prefs.getBoolean(KEY_ALPHABET_AUTO_DETECT, false)
 
     val rawScale = prefs.getFloat(KEY_BOUNDING_BOX_SCALE, 2f)
     val validScale = BOUNDING_BOX_SCALE_STEPS.minByOrNull { abs(it - rawScale) } ?: 2f
@@ -413,7 +445,8 @@ fun loadSavedPrefs(context: Context): SavedSettings {
         scanFiveAngles = scanFiveAngles,
         scanAngles = scanAngles,
         dontSaveIfNoRedaction = dontSaveIfNoRedaction,
-        dontSaveScreenshotIfNoRedaction = dontSaveScreenshotIfNoRedaction,
+        extractTextInfoOnRedacted = extractTextInfo,
+        alphabetAutoDetect = alphabetAutoDetect,
         boundingBoxScale = validScale,
         screenshotReductionPercent = validReduction,
         accessibilityTriggerMode = validTrigger,
@@ -432,7 +465,8 @@ private fun savePrefs(
     scanFiveAngles: Boolean,
     scanAngles: List<Int>,
     dontSaveIfNoRedaction: Boolean,
-    dontSaveScreenshotIfNoRedaction: Boolean,
+    extractTextInfoOnRedacted: Boolean,
+    alphabetAutoDetect: Boolean,
     boundingBoxScale: Float,
     screenshotReductionPercent: Int,
     accessibilityTriggerMode: String,
@@ -459,7 +493,8 @@ private fun savePrefs(
         .putBoolean(KEY_SCAN_FIVE_ANGLES, scanFiveAngles)
         .putString(KEY_SCAN_ANGLES_LIST, encodeAngles(scanAngles))
         .putBoolean(KEY_DONT_SAVE_IF_NO_REDACTION, dontSaveIfNoRedaction)
-        .putBoolean(KEY_DONT_SAVE_SCREENSHOT_IF_NO_REDACTION, dontSaveScreenshotIfNoRedaction)
+        .putBoolean(KEY_EXTRACT_TEXT_INFO, extractTextInfoOnRedacted)
+        .putBoolean(KEY_ALPHABET_AUTO_DETECT, alphabetAutoDetect)
         .putFloat(KEY_BOUNDING_BOX_SCALE, boundingBoxScale)
         .putInt(KEY_SCREENSHOT_REDUCTION_PERCENT, screenshotReductionPercent)
         .putString(KEY_ACCESSIBILITY_TRIGGER_MODE, accessibilityTriggerMode)
@@ -478,7 +513,7 @@ private fun exportSettingsToJson(settings: SavedSettings): String {
         put("colorName", f.colorName)
     }
     return JSONObject().apply {
-        put("version", 1)
+        put("version", 2)
         put("f1", filterToJson(settings.f1))
         put("f2", filterToJson(settings.f2))
         put("maxDimension", settings.maxDimension)
@@ -487,7 +522,8 @@ private fun exportSettingsToJson(settings: SavedSettings): String {
         put("scanFiveAngles", settings.scanFiveAngles)
         put("scanAngles", JSONArray(settings.scanAngles))
         put("dontSaveIfNoRedaction", settings.dontSaveIfNoRedaction)
-        put("dontSaveScreenshotIfNoRedaction", settings.dontSaveScreenshotIfNoRedaction)
+        put("extractTextInfoOnRedacted", settings.extractTextInfoOnRedacted)
+        put("alphabetAutoDetect", settings.alphabetAutoDetect)
         put("boundingBoxScale", settings.boundingBoxScale.toDouble())
         put("screenshotReductionPercent", settings.screenshotReductionPercent)
         put("accessibilityTriggerMode", settings.accessibilityTriggerMode)
@@ -557,16 +593,45 @@ private fun importSettingsFromJson(jsonText: String, fallback: SavedSettings): S
         scanFiveAngles = root.optBoolean("scanFiveAngles", fallback.scanFiveAngles),
         scanAngles = parsedAngles,
         dontSaveIfNoRedaction = root.optBoolean("dontSaveIfNoRedaction", fallback.dontSaveIfNoRedaction),
-        dontSaveScreenshotIfNoRedaction = root.optBoolean(
-            "dontSaveScreenshotIfNoRedaction",
-            fallback.dontSaveScreenshotIfNoRedaction
+        extractTextInfoOnRedacted = root.optBoolean(
+            "extractTextInfoOnRedacted",
+            fallback.extractTextInfoOnRedacted
         ),
+        alphabetAutoDetect = root.optBoolean("alphabetAutoDetect", fallback.alphabetAutoDetect),
         boundingBoxScale = validScale,
         screenshotReductionPercent = validReduction,
         accessibilityTriggerMode = validTrigger,
         separateThreeRoleCount = root.optBoolean("separateThreeRoleCount", fallback.separateThreeRoleCount),
         historyFileNames = fallback.historyFileNames
     )
+}
+
+private fun saveExtractedTextToDocuments(context: Context, baseName: String, words: List<String>) {
+    val cleanBase = baseName.substringBeforeLast('.').replace(Regex("[^A-Za-z0-9._-]"), "_")
+    val fileName = "$cleanBase.txt"
+    val content = if (words.isEmpty()) "(No words detected)" else words.joinToString(separator = "\n")
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOCUMENTS}/TextRedactor")
+        }
+        val uri = context.contentResolver.insert(MediaStore.Files.getContentUri("external"), values)
+        if (uri != null) {
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(content.toByteArray(Charsets.UTF_8))
+            }
+            return
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    val docsDir = File(
+        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS),
+        "TextRedactor"
+    ).apply { mkdirs() }
+    File(docsDir, fileName).writeText(content, Charsets.UTF_8)
 }
 
 private fun resolveDisplayFileName(context: Context, uri: Uri, fallbackPrefix: String): String {
@@ -587,7 +652,6 @@ private fun resolveDisplayFileName(context: Context, uri: Uri, fallbackPrefix: S
             }
         }
     } catch (_: Exception) {
-        // Fallback below
     }
     val tail = uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':')
     return if (!tail.isNullOrBlank()) tail else "$fallbackPrefix.bin"
@@ -646,7 +710,6 @@ private fun collectImageUrisFromFolder(context: Context, treeUri: Uri): List<Uri
                 }
             }
         } catch (_: Exception) {
-            // Skip unreadable folder
         }
     }
 
@@ -801,9 +864,7 @@ private fun CustomCameraCaptureScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Button(
-                onClick = {
-                    if (!isCapturing) onCancelAll()
-                },
+                onClick = { if (!isCapturing) onCancelAll() },
                 modifier = Modifier.rotate(animatedUiRotation),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = androidx.compose.ui.graphics.Color(0xFFD32F2F),
@@ -860,11 +921,7 @@ private fun CustomCameraCaptureScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Button(
-                onClick = {
-                    if (!isCapturing && stagedCount > 0) {
-                        onConfirmOk()
-                    }
-                },
+                onClick = { if (!isCapturing && stagedCount > 0) onConfirmOk() },
                 enabled = !isCapturing && stagedCount > 0,
                 modifier = Modifier.rotate(animatedUiRotation),
                 shape = RoundedCornerShape(12.dp)
@@ -920,10 +977,7 @@ private fun CustomCameraCaptureScreen(
 }
 
 @Composable
-private fun TopRightCameraLogoButton(
-    onClick: () -> Unit,
-    enabled: Boolean
-) {
+private fun TopRightCameraLogoButton(onClick: () -> Unit, enabled: Boolean) {
     Box(
         modifier = Modifier
             .size(44.dp)
@@ -936,7 +990,6 @@ private fun TopRightCameraLogoButton(
             val h = size.height
             val color = androidx.compose.ui.graphics.Color.White
             val strokeW = size.minDimension * 0.085f
-
             val bodyTop = h * 0.28f
             val bodyHeight = h * 0.50f
             drawRoundRect(
@@ -946,7 +999,6 @@ private fun TopRightCameraLogoButton(
                 cornerRadius = CornerRadius(w * 0.12f, w * 0.12f),
                 style = Stroke(width = strokeW)
             )
-
             val turretPath = Path().apply {
                 moveTo(w * 0.32f, bodyTop)
                 lineTo(w * 0.38f, h * 0.16f)
@@ -956,13 +1008,8 @@ private fun TopRightCameraLogoButton(
             drawPath(
                 path = turretPath,
                 color = color,
-                style = Stroke(
-                    width = strokeW,
-                    cap = StrokeCap.Round,
-                    join = StrokeJoin.Round
-                )
+                style = Stroke(width = strokeW, cap = StrokeCap.Round, join = StrokeJoin.Round)
             )
-
             drawCircle(
                 color = color,
                 radius = size.minDimension * 0.15f,
@@ -1005,11 +1052,7 @@ private fun ScanFromDifferentAnglesSection(
                     .clickable(enabled = enabled) { onToggleChecked(!checked) },
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Checkbox(
-                    checked = checked,
-                    enabled = enabled,
-                    onCheckedChange = { onToggleChecked(it) }
-                )
+                Checkbox(checked = checked, enabled = enabled, onCheckedChange = { onToggleChecked(it) })
                 Text(
                     text = "Scan From Different Angles",
                     fontSize = 17.sp,
@@ -1098,24 +1141,17 @@ private fun ScanFromDifferentAnglesSection(
                         onAddAngle(value)
                         showAddDialog = false
                     }
-                }) {
-                    Text("Add")
-                }
+                }) { Text("Add") }
             },
             dismissButton = {
-                TextButton(onClick = { showAddDialog = false }) {
-                    Text("Cancel")
-                }
+                TextButton(onClick = { showAddDialog = false }) { Text("Cancel") }
             }
         )
     }
 }
 
 @Composable
-private fun ScreenshotResolutionRow(
-    reductionPercent: Int,
-    onCycleReduction: () -> Unit
-) {
+private fun ScreenshotResolutionRow(reductionPercent: Int, onCycleReduction: () -> Unit) {
     Surface(
         onClick = onCycleReduction,
         modifier = Modifier.fillMaxWidth(),
@@ -1130,22 +1166,13 @@ private fun ScreenshotResolutionRow(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "ScreenshotResolution",
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-
+            Text("ScreenshotResolution", fontSize = 14.sp, fontWeight = FontWeight.Medium)
             Surface(
                 shape = RoundedCornerShape(8.dp),
                 color = androidx.compose.ui.graphics.Color(0xFF12151C),
                 border = BorderStroke(1.dp, androidx.compose.ui.graphics.Color(0xFF3A4152))
             ) {
-                Box(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    contentAlignment = Alignment.Center
-                ) {
+                Box(modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
                     Text(
                         text = "-$reductionPercent%",
                         fontSize = 13.sp,
@@ -1159,60 +1186,27 @@ private fun ScreenshotResolutionRow(
 }
 
 @Composable
-private fun AccessibilityTriggerModeSelector(
-    selectedMode: String,
-    onSelectMode: (String) -> Unit
-) {
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Text(
-            text = "Accessibility Trigger",
-            fontSize = 14.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = androidx.compose.ui.graphics.Color.White
-        )
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            val isDoubleTap = selectedMode == ACCESSIBILITY_TRIGGER_DOUBLE_TAP
-            val isSingleTap = selectedMode == ACCESSIBILITY_TRIGGER_SINGLE_TAP
-
-            if (isDoubleTap) {
-                Button(
-                    onClick = { onSelectMode(ACCESSIBILITY_TRIGGER_DOUBLE_TAP) },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(10.dp)
-                ) {
+private fun AccessibilityTriggerModeSelector(selectedMode: String, onSelectMode: (String) -> Unit) {
+    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Accessibility Trigger", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = androidx.compose.ui.graphics.Color.White)
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            val isDouble = selectedMode == ACCESSIBILITY_TRIGGER_DOUBLE_TAP
+            val isSingle = selectedMode == ACCESSIBILITY_TRIGGER_SINGLE_TAP
+            if (isDouble) {
+                Button(onClick = { onSelectMode(ACCESSIBILITY_TRIGGER_DOUBLE_TAP) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp)) {
                     Text("Double Tap", fontSize = 12.sp, maxLines = 1)
                 }
             } else {
-                OutlinedButton(
-                    onClick = { onSelectMode(ACCESSIBILITY_TRIGGER_DOUBLE_TAP) },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(10.dp)
-                ) {
+                OutlinedButton(onClick = { onSelectMode(ACCESSIBILITY_TRIGGER_DOUBLE_TAP) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp)) {
                     Text("Double Tap", fontSize = 12.sp, maxLines = 1)
                 }
             }
-
-            if (isSingleTap) {
-                Button(
-                    onClick = { onSelectMode(ACCESSIBILITY_TRIGGER_SINGLE_TAP) },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(10.dp)
-                ) {
+            if (isSingle) {
+                Button(onClick = { onSelectMode(ACCESSIBILITY_TRIGGER_SINGLE_TAP) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp)) {
                     Text("Single Tap", fontSize = 12.sp, maxLines = 1)
                 }
             } else {
-                OutlinedButton(
-                    onClick = { onSelectMode(ACCESSIBILITY_TRIGGER_SINGLE_TAP) },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(10.dp)
-                ) {
+                OutlinedButton(onClick = { onSelectMode(ACCESSIBILITY_TRIGGER_SINGLE_TAP) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp)) {
                     Text("Single Tap", fontSize = 12.sp, maxLines = 1)
                 }
             }
@@ -1221,31 +1215,18 @@ private fun AccessibilityTriggerModeSelector(
 }
 
 @Composable
-private fun BoundingBoxSizeSliderControl(
-    selectedValue: Float,
-    steps: List<Float>,
-    onValueChange: (Float) -> Unit
-) {
+private fun BoundingBoxSizeSliderControl(selectedValue: Float, steps: List<Float>, onValueChange: (Float) -> Unit) {
     val safeIndex = steps.indexOfFirst { abs(it - selectedValue) < 0.0001f }.coerceAtLeast(0)
     var trackWidthPx by remember { mutableFloatStateOf(0f) }
 
     fun indexFromX(xPx: Float): Int {
         if (trackWidthPx <= 0f || steps.size <= 1) return safeIndex
         val fraction = (xPx / trackWidthPx).coerceIn(0f, 1f)
-        return (fraction * (steps.lastIndex)).roundToInt().coerceIn(0, steps.lastIndex)
+        return (fraction * steps.lastIndex).roundToInt().coerceIn(0, steps.lastIndex)
     }
 
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Text(
-            text = "Change Bounding-Box Size",
-            fontSize = 14.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = androidx.compose.ui.graphics.Color.White
-        )
-
+    Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("Change Bounding-Box Size", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = androidx.compose.ui.graphics.Color.White)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1254,18 +1235,14 @@ private fun BoundingBoxSizeSliderControl(
                 .pointerInput(steps, trackWidthPx) {
                     detectTapGestures { offset ->
                         val nextIdx = indexFromX(offset.x)
-                        if (nextIdx != safeIndex) {
-                            onValueChange(steps[nextIdx])
-                        }
+                        if (nextIdx != safeIndex) onValueChange(steps[nextIdx])
                     }
                 }
                 .pointerInput(steps, trackWidthPx) {
                     detectHorizontalDragGestures { change, _ ->
                         change.consume()
                         val nextIdx = indexFromX(change.position.x)
-                        if (nextIdx != safeIndex) {
-                            onValueChange(steps[nextIdx])
-                        }
+                        if (nextIdx != safeIndex) onValueChange(steps[nextIdx])
                     }
                 }
         ) {
@@ -1280,103 +1257,46 @@ private fun BoundingBoxSizeSliderControl(
                 val stepFraction = if (count > 1) safeIndex.toFloat() / (count - 1).toFloat() else 0f
                 val thumbCenterX = horizontalPad + (usableW * stepFraction)
 
-                val lineColor = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.85f)
-                val tickColor = androidx.compose.ui.graphics.Color.White.copy(alpha = 0.6f)
-
-                drawLine(
-                    color = lineColor,
-                    start = Offset(0f, midY),
-                    end = Offset(w, midY),
-                    strokeWidth = 2.5.dp.toPx(),
-                    cap = StrokeCap.Round
-                )
-
+                drawLine(androidx.compose.ui.graphics.Color.White.copy(alpha = 0.85f), Offset(0f, midY), Offset(w, midY), 2.5.dp.toPx(), StrokeCap.Round)
                 for (i in 0 until count) {
                     val f = if (count > 1) i.toFloat() / (count - 1).toFloat() else 0f
                     val tx = horizontalPad + (usableW * f)
                     val tickHalfH = if (i == 0 || i == count - 1) 11.dp.toPx() else 7.dp.toPx()
-                    drawLine(
-                        color = tickColor,
-                        start = Offset(tx, midY - tickHalfH),
-                        end = Offset(tx, midY + tickHalfH),
-                        strokeWidth = 2.dp.toPx(),
-                        cap = StrokeCap.Round
-                    )
+                    drawLine(androidx.compose.ui.graphics.Color.White.copy(alpha = 0.6f), Offset(tx, midY - tickHalfH), Offset(tx, midY + tickHalfH), 2.dp.toPx(), StrokeCap.Round)
                 }
-
                 val thumbH = 34.dp.toPx()
-                drawRoundRect(
-                    color = androidx.compose.ui.graphics.Color(0xFFFF7A66),
-                    topLeft = Offset(thumbCenterX - thumbW / 2f, midY - thumbH / 2f),
-                    size = Size(thumbW, thumbH),
-                    cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx())
-                )
+                drawRoundRect(androidx.compose.ui.graphics.Color(0xFFFF7A66), Offset(thumbCenterX - thumbW / 2f, midY - thumbH / 2f), Size(thumbW, thumbH), CornerRadius(4.dp.toPx(), 4.dp.toPx()))
             }
         }
-
         Surface(
             shape = RoundedCornerShape(8.dp),
             color = androidx.compose.ui.graphics.Color(0xFF12151C),
             border = BorderStroke(1.dp, androidx.compose.ui.graphics.Color(0xFF3A4152))
         ) {
-            Box(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = formatScaleLabel(steps[safeIndex]),
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = androidx.compose.ui.graphics.Color.White
-                )
+            Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
+                Text(formatScaleLabel(steps[safeIndex]), fontSize = 15.sp, fontWeight = FontWeight.Bold, color = androidx.compose.ui.graphics.Color.White)
             }
         }
     }
 }
 
 @Composable
-private fun ThreeBarsMenuButton(
-    onClick: () -> Unit,
-    enabled: Boolean
-) {
-    Box(
-        modifier = Modifier
-            .size(44.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(enabled = enabled, onClick = onClick),
-        contentAlignment = Alignment.Center
-    ) {
+private fun ThreeBarsMenuButton(onClick: () -> Unit, enabled: Boolean) {
+    Box(modifier = Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)).clickable(enabled = enabled, onClick = onClick), contentAlignment = Alignment.Center) {
         ComposeCanvas(modifier = Modifier.size(width = 24.dp, height = 18.dp)) {
-            val barColor = androidx.compose.ui.graphics.Color.White
             val barHeight = size.height * 0.16f
             val spacing = (size.height - barHeight * 3f) / 2f
             val radius = CornerRadius(barHeight / 2f, barHeight / 2f)
-
             for (i in 0 until 3) {
-                val top = i * (barHeight + spacing)
-                drawRoundRect(
-                    color = barColor,
-                    topLeft = Offset(0f, top),
-                    size = Size(size.width, barHeight),
-                    cornerRadius = radius
-                )
+                drawRoundRect(androidx.compose.ui.graphics.Color.White, Offset(0f, i * (barHeight + spacing)), Size(size.width, barHeight), radius)
             }
         }
     }
 }
 
 @Composable
-private fun GearIconButton(
-    onClick: () -> Unit,
-    enabled: Boolean
-) {
-    Box(
-        modifier = Modifier
-            .size(44.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(enabled = enabled, onClick = onClick),
-        contentAlignment = Alignment.Center
-    ) {
+private fun GearIconButton(onClick: () -> Unit, enabled: Boolean) {
+    Box(modifier = Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)).clickable(enabled = enabled, onClick = onClick), contentAlignment = Alignment.Center) {
         ComposeCanvas(modifier = Modifier.size(24.dp)) {
             val cx = size.width / 2f
             val cy = size.height / 2f
@@ -1384,201 +1304,93 @@ private fun GearIconButton(
             val innerR = size.minDimension * 0.14f
             val toothLen = size.minDimension * 0.13f
             val toothWidth = size.minDimension * 0.15f
-            val color = androidx.compose.ui.graphics.Color.White
-
             for (i in 0 until 8) {
                 val angle = (i * 45.0) * (PI / 180.0)
-                val cosA = cos(angle).toFloat()
-                val sinA = sin(angle).toFloat()
-                val tx = cx + cosA * (outerR + toothLen * 0.35f)
-                val ty = cy + sinA * (outerR + toothLen * 0.35f)
-                drawCircle(
-                    color = color,
-                    radius = toothWidth * 0.55f,
-                    center = Offset(tx, ty)
-                )
+                drawCircle(androidx.compose.ui.graphics.Color.White, toothWidth * 0.55f, Offset(cx + cos(angle).toFloat() * (outerR + toothLen * 0.35f), cy + sin(angle).toFloat() * (outerR + toothLen * 0.35f)))
             }
-
-            drawCircle(
-                color = color,
-                radius = outerR,
-                center = Offset(cx, cy),
-                style = Stroke(width = size.minDimension * 0.12f)
-            )
-            drawCircle(
-                color = color,
-                radius = innerR,
-                center = Offset(cx, cy),
-                style = Stroke(width = size.minDimension * 0.1f)
-            )
+            drawCircle(androidx.compose.ui.graphics.Color.White, outerR, Offset(cx, cy), style = Stroke(width = size.minDimension * 0.12f))
+            drawCircle(androidx.compose.ui.graphics.Color.White, innerR, Offset(cx, cy), style = Stroke(width = size.minDimension * 0.1f))
         }
     }
 }
 
 @Composable
-private fun EyeIconButton(
-    isClosed: Boolean,
-    onClick: () -> Unit
-) {
-    Box(
-        modifier = Modifier
-            .size(44.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center
-    ) {
+private fun EyeIconButton(isClosed: Boolean, onClick: () -> Unit) {
+    Box(modifier = Modifier.size(44.dp).clip(RoundedCornerShape(10.dp)).clickable(onClick = onClick), contentAlignment = Alignment.Center) {
         ComposeCanvas(modifier = Modifier.size(24.dp)) {
             val w = size.width
             val h = size.height
-            val color = androidx.compose.ui.graphics.Color.White
             val strokeW = size.minDimension * 0.09f
-
             val eyePath = Path().apply {
                 moveTo(w * 0.12f, h * 0.5f)
                 cubicTo(w * 0.30f, h * 0.20f, w * 0.70f, h * 0.20f, w * 0.88f, h * 0.5f)
                 cubicTo(w * 0.70f, h * 0.80f, w * 0.30f, h * 0.80f, w * 0.12f, h * 0.5f)
                 close()
             }
-
-            drawPath(
-                path = eyePath,
-                color = color,
-                style = Stroke(
-                    width = strokeW,
-                    cap = StrokeCap.Round,
-                    join = StrokeJoin.Round
-                )
-            )
-
+            drawPath(eyePath, androidx.compose.ui.graphics.Color.White, style = Stroke(width = strokeW, cap = StrokeCap.Round, join = StrokeJoin.Round))
             if (!isClosed) {
-                drawCircle(
-                    color = color,
-                    radius = size.minDimension * 0.13f,
-                    center = Offset(w * 0.5f, h * 0.5f)
-                )
+                drawCircle(androidx.compose.ui.graphics.Color.White, size.minDimension * 0.13f, Offset(w * 0.5f, h * 0.5f))
             } else {
-                drawLine(
-                    color = color,
-                    start = Offset(w * 0.18f, h * 0.82f),
-                    end = Offset(w * 0.82f, h * 0.18f),
-                    strokeWidth = strokeW * 1.15f,
-                    cap = StrokeCap.Round
-                )
+                drawLine(androidx.compose.ui.graphics.Color.White, Offset(w * 0.18f, h * 0.82f), Offset(w * 0.82f, h * 0.18f), strokeW * 1.15f, StrokeCap.Round)
             }
         }
     }
 }
 
 @Composable
-private fun WavyProgressIndicator(
-    progress: Float,
-    isActiveWave: Boolean,
-    modifier: Modifier = Modifier
-) {
-    val speedFactor by animateFloatAsState(
-        targetValue = if (isActiveWave) 1f else 0f,
-        animationSpec = tween(durationMillis = 1000, easing = FastOutSlowInEasing),
-        label = "wave_speed_1s_easing"
-    )
-    val amplitudeFactor by animateFloatAsState(
-        targetValue = if (isActiveWave) 1f else 0f,
-        animationSpec = tween(durationMillis = 1000, easing = FastOutSlowInEasing),
-        label = "wave_amplitude_1s_easing"
-    )
-
+private fun WavyProgressIndicator(progress: Float, isActiveWave: Boolean, modifier: Modifier = Modifier) {
+    val speedFactor by animateFloatAsState(if (isActiveWave) 1f else 0f, tween(1000, easing = FastOutSlowInEasing), label = "wave_speed")
+    val amplitudeFactor by animateFloatAsState(if (isActiveWave) 1f else 0f, tween(1000, easing = FastOutSlowInEasing), label = "wave_amp")
     var phase by remember { mutableFloatStateOf(0f) }
 
     LaunchedEffect(isActiveWave) {
         if (!isActiveWave) return@LaunchedEffect
         var lastNanos = 0L
-        val baseRadiansPerSecond = (2.0 * PI * 1.15).toFloat()
+        val baseRadPerSec = (2.0 * PI * 1.15).toFloat()
         while (true) {
             withFrameNanos { frameNanos ->
                 if (lastNanos != 0L) {
-                    val dtSeconds = ((frameNanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
-                    phase = (phase + dtSeconds * baseRadiansPerSecond * speedFactor) % (2.0 * PI).toFloat()
+                    val dt = ((frameNanos - lastNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
+                    phase = (phase + dt * baseRadPerSec * speedFactor) % (2.0 * PI).toFloat()
                 }
                 lastNanos = frameNanos
             }
         }
     }
 
-    val clampedProgress = progress.coerceIn(0f, 1f)
-
+    val clamped = progress.coerceIn(0f, 1f)
     ComposeCanvas(modifier = modifier.height(24.dp)) {
         val w = size.width
         val h = size.height
         val midY = h / 2f
-        val activeW = w * clampedProgress
-
+        val activeW = w * clamped
         if (activeW < w - 1f) {
-            drawLine(
-                color = androidx.compose.ui.graphics.Color(0xFF28312E),
-                start = Offset(activeW.coerceAtLeast(0f), midY),
-                end = Offset(w, midY),
-                strokeWidth = 3.dp.toPx(),
-                cap = StrokeCap.Round
-            )
+            drawLine(androidx.compose.ui.graphics.Color(0xFF28312E), Offset(activeW.coerceAtLeast(0f), midY), Offset(w, midY), 3.dp.toPx(), StrokeCap.Round)
         }
-
         if (activeW > 1f) {
-            val baseAmp = (h * 0.24f).coerceAtLeast(2.5f)
-            val waveAmp = baseAmp * amplitudeFactor
+            val waveAmp = (h * 0.24f).coerceAtLeast(2.5f) * amplitudeFactor
             val wavelength = 28.dp.toPx().coerceAtLeast(14f)
             val path = Path()
-            val steps = ((activeW / 6f).toInt()).coerceAtLeast(4)
-
+            val steps = (activeW / 6f).toInt().coerceAtLeast(4)
             for (s in 0..steps) {
                 val x = (activeW * s) / steps.toFloat()
-                val theta = ((2.0 * PI * x) / wavelength) - phase
-                val y = midY + (sin(theta).toFloat() * waveAmp)
-                if (s == 0) {
-                    path.moveTo(x, y)
-                } else {
-                    path.lineTo(x, y)
-                }
+                val y = midY + sin(((2.0 * PI * x) / wavelength) - phase).toFloat() * waveAmp
+                if (s == 0) path.moveTo(x, y) else path.lineTo(x, y)
             }
-
-            drawPath(
-                path = path,
-                color = androidx.compose.ui.graphics.Color(0xFFFF7A66),
-                style = Stroke(
-                    width = 4.dp.toPx(),
-                    cap = StrokeCap.Round,
-                    join = StrokeJoin.Round
-                )
-            )
+            drawPath(path, androidx.compose.ui.graphics.Color(0xFFFF7A66), style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
         }
     }
 }
 
 @Composable
-private fun ColorPickerDialog(
-    onSelectColor: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
+private fun ColorPickerDialog(onSelectColor: (String) -> Unit, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = {
-            Text(
-                text = "Choose a color",
-                fontWeight = FontWeight.SemiBold
-            )
-        },
+        title = { Text("Choose a color", fontWeight = FontWeight.SemiBold) },
         text = {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 COLOR_OPTIONS.forEach { colorName ->
-                    OutlinedButton(
-                        onClick = {
-                            onSelectColor(colorName)
-                            onDismiss()
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
+                    OutlinedButton(onClick = { onSelectColor(colorName); onDismiss() }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp)) {
                         Text(colorName)
                     }
                 }
@@ -1605,11 +1417,7 @@ private fun FilterEditorSection(
     onOpenColorDialog: () -> Unit
 ) {
     val modes = listOf(MODE_SAL, MODE_LETRA)
-    val visualTransformation = if (hideLetters) {
-        PasswordVisualTransformation('•')
-    } else {
-        VisualTransformation.None
-    }
+    val visualTransformation = if (hideLetters) PasswordVisualTransformation('•') else VisualTransformation.None
 
     OutlinedTextField(
         value = letters,
@@ -1620,96 +1428,46 @@ private fun FilterEditorSection(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp)
     )
-
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        FilterChip(
-            selected = endsWith,
-            onClick = onToggleEnds,
-            label = { Text("Ends with", fontSize = 12.sp) },
-            modifier = Modifier.weight(1f)
-        )
-        FilterChip(
-            selected = startsWith,
-            onClick = onToggleStarts,
-            label = { Text("Starts with", fontSize = 12.sp) },
-            modifier = Modifier.weight(1f)
-        )
-        FilterChip(
-            selected = contains,
-            onClick = onToggleContains,
-            label = { Text("Contains", fontSize = 12.sp) },
-            modifier = Modifier.weight(1f)
-        )
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(selected = endsWith, onClick = onToggleEnds, label = { Text("Ends with", fontSize = 12.sp) }, modifier = Modifier.weight(1f))
+        FilterChip(selected = startsWith, onClick = onToggleStarts, label = { Text("Starts with", fontSize = 12.sp) }, modifier = Modifier.weight(1f))
+        FilterChip(selected = contains, onClick = onToggleContains, label = { Text("Contains", fontSize = 12.sp) }, modifier = Modifier.weight(1f))
     }
-
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
+    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         modes.forEach { m ->
             if (mode == m) {
-                Button(
-                    onClick = { onModeChange(m) },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(10.dp)
-                ) {
-                    Text(m)
-                }
+                Button(onClick = { onModeChange(m) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp)) { Text(m) }
             } else {
-                OutlinedButton(
-                    onClick = { onModeChange(m) },
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(10.dp)
-                ) {
-                    Text(m)
-                }
+                OutlinedButton(onClick = { onModeChange(m) }, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp)) { Text(m) }
             }
         }
     }
-
-    OutlinedButton(
-        onClick = onOpenColorDialog,
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(10.dp)
-    ) {
+    OutlinedButton(onClick = onOpenColorDialog, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(10.dp)) {
         Text("Change bounding box color")
     }
 }
 
 fun scaleBitmapToMaxDimension(source: Bitmap, maxDimension: Int): Bitmap {
-    if (maxDimension <= 0) {
-        return source.copy(Bitmap.Config.ARGB_8888, false)
-    }
+    if (maxDimension <= 0) return source.copy(Bitmap.Config.ARGB_8888, false)
     val w = source.width
     val h = source.height
-    if (w <= maxDimension && h <= maxDimension) {
-        return source.copy(Bitmap.Config.ARGB_8888, false)
-    }
+    if (w <= maxDimension && h <= maxDimension) return source.copy(Bitmap.Config.ARGB_8888, false)
     val scale = maxDimension.toFloat() / maxOf(w, h).toFloat()
-    val targetW = (w * scale).roundToInt().coerceAtLeast(1)
-    val targetH = (h * scale).roundToInt().coerceAtLeast(1)
-    return Bitmap.createScaledBitmap(source, targetW, targetH, true)
+    return Bitmap.createScaledBitmap(source, (w * scale).roundToInt().coerceAtLeast(1), (h * scale).roundToInt().coerceAtLeast(1), true)
 }
 
 fun reduceBitmapByPercentage(source: Bitmap, reductionPercent: Int): Bitmap {
-    val clampedReduction = reductionPercent.coerceIn(0, 90)
-    if (clampedReduction == 0) {
-        return source.copy(Bitmap.Config.ARGB_8888, false)
-    }
-    val keepFactor = (100f - clampedReduction) / 100f
-    val targetW = (source.width * keepFactor).roundToInt().coerceAtLeast(1)
-    val targetH = (source.height * keepFactor).roundToInt().coerceAtLeast(1)
-    return Bitmap.createScaledBitmap(source, targetW, targetH, true)
+    val clamped = reductionPercent.coerceIn(0, 90)
+    if (clamped == 0) return source.copy(Bitmap.Config.ARGB_8888, false)
+    val factor = (100f - clamped) / 100f
+    return Bitmap.createScaledBitmap(source, (source.width * factor).roundToInt().coerceAtLeast(1), (source.height * factor).roundToInt().coerceAtLeast(1), true)
 }
 
 private fun createOcrEnhancedBitmap(source: Bitmap): Bitmap {
     val boosted = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
     val canvas = Canvas(boosted)
-    val contrast = 1.45f
-    val translate = -0.22f * 255f
+    val contrast = 1.75f
+    val translate = -0.14f * 255f
     val matrix = ColorMatrix(
         floatArrayOf(
             contrast, 0f, 0f, 0f, translate,
@@ -1726,44 +1484,45 @@ private fun createOcrEnhancedBitmap(source: Bitmap): Bitmap {
     return boosted
 }
 
-private fun replacePreviewBitmap(current: Bitmap?, next: Bitmap?): Bitmap? {
-    if (current != null && current !== next && !current.isRecycled) {
-        current.recycle()
+private fun createDimmedWhiteOnBlackBoostBitmap(source: Bitmap): Bitmap {
+    val boosted = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(boosted)
+    val luminance = ColorMatrix().apply { setSaturation(0f) }
+    val lift = ColorMatrix(
+        floatArrayOf(
+            2.4f, 0f, 0f, 0f, 48f,
+            0f, 2.4f, 0f, 0f, 48f,
+            0f, 0f, 2.4f, 0f, 48f,
+            0f, 0f, 0f, 1f, 0f
+        )
+    )
+    luminance.postConcat(lift)
+    val paint = Paint().apply {
+        colorFilter = ColorMatrixColorFilter(luminance)
+        isAntiAlias = true
     }
+    canvas.drawBitmap(source, 0f, 0f, paint)
+    return boosted
+}
+
+private fun replacePreviewBitmap(current: Bitmap?, next: Bitmap?): Bitmap? {
+    if (current != null && current !== next && !current.isRecycled) current.recycle()
     return next
 }
 
 private fun resolveMediaStoreImageUri(context: Context, uri: Uri): Uri {
-    if (uri.authority == MediaStore.AUTHORITY && !uri.path.orEmpty().contains("/picker/")) {
-        return uri
-    }
-
-    val lastSegment = uri.lastPathSegment.orEmpty()
-    val numericId = lastSegment.substringAfterLast(':').toLongOrNull()
-    if (numericId != null) {
-        return ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, numericId)
-    }
-
+    if (uri.authority == MediaStore.AUTHORITY && !uri.path.orEmpty().contains("/picker/")) return uri
+    val numericId = uri.lastPathSegment.orEmpty().substringAfterLast(':').toLongOrNull()
+    if (numericId != null) return ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, numericId)
     try {
-        context.contentResolver.query(
-            uri,
-            arrayOf(MediaStore.Images.Media._ID),
-            null,
-            null,
-            null
-        )?.use { cursor ->
+        context.contentResolver.query(uri, arrayOf(MediaStore.Images.Media._ID), null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) {
-                val idIdx = cursor.getColumnIndex(MediaStore.Images.Media._ID)
-                if (idIdx != -1) {
-                    val id = cursor.getLong(idIdx)
-                    return ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
-                }
+                val idx = cursor.getColumnIndex(MediaStore.Images.Media._ID)
+                if (idx != -1) return ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cursor.getLong(idx))
             }
         }
     } catch (_: Exception) {
-        // Fallback to original URI
     }
-
     return uri
 }
 
@@ -1771,15 +1530,7 @@ private fun tryDeleteDirectly(context: Context, uri: Uri): Boolean {
     val targetUri = resolveMediaStoreImageUri(context, uri)
     return try {
         val deleted = context.contentResolver.delete(targetUri, null, null)
-        if (deleted > 0) {
-            true
-        } else if (DocumentsContract.isDocumentUri(context, uri)) {
-            DocumentsContract.deleteDocument(context.contentResolver, uri)
-        } else {
-            false
-        }
-    } catch (_: SecurityException) {
-        false
+        if (deleted > 0) true else if (DocumentsContract.isDocumentUri(context, uri)) DocumentsContract.deleteDocument(context.contentResolver, uri) else false
     } catch (_: Exception) {
         false
     }
@@ -1789,7 +1540,6 @@ private fun tryDeleteDirectly(context: Context, uri: Uri): Boolean {
 fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-
     val initial = remember { loadSavedPrefs(context) }
 
     var selectionSource by remember { mutableStateOf(SelectionSource.NONE) }
@@ -1813,7 +1563,8 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
     var scanFiveAngles by remember { mutableStateOf(initial.scanFiveAngles) }
     var scanAngles by remember { mutableStateOf(initial.scanAngles) }
     var dontSaveIfNoRedaction by remember { mutableStateOf(initial.dontSaveIfNoRedaction) }
-    var dontSaveScreenshotIfNoRedaction by remember { mutableStateOf(initial.dontSaveScreenshotIfNoRedaction) }
+    var extractTextInfoOnRedacted by remember { mutableStateOf(initial.extractTextInfoOnRedacted) }
+    var alphabetAutoDetect by remember { mutableStateOf(initial.alphabetAutoDetect) }
     var boundingBoxScale by remember { mutableFloatStateOf(initial.boundingBoxScale) }
     var screenshotReductionPercent by remember { mutableIntStateOf(initial.screenshotReductionPercent) }
     var accessibilityTriggerMode by remember { mutableStateOf(initial.accessibilityTriggerMode) }
@@ -1843,49 +1594,22 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
     var showProgressUi by remember { mutableStateOf(false) }
     var summaryResultText by remember { mutableStateOf("") }
 
-    fun collectCurrentFilters(): List<FilterConfig> {
-        return buildList {
-            if (letters1.isNotBlank() && (ends1 || starts1 || contains1)) {
-                add(
-                    FilterConfig(
-                        letters = letters1.trim().lowercase(),
-                        endsWith = ends1,
-                        startsWith = starts1,
-                        contains = contains1,
-                        mode = mode1,
-                        colorName = color1
-                    )
-                )
-            }
-            if (letters2.isNotBlank() && (ends2 || starts2 || contains2)) {
-                add(
-                    FilterConfig(
-                        letters = letters2.trim().lowercase(),
-                        endsWith = ends2,
-                        startsWith = starts2,
-                        contains = contains2,
-                        mode = mode2,
-                        colorName = color2
-                    )
-                )
-            }
+    fun collectCurrentFilters(): List<FilterConfig> = buildList {
+        if (letters1.isNotBlank() && (ends1 || starts1 || contains1)) {
+            add(FilterConfig(letters1.trim().lowercase(), ends1, starts1, contains1, mode1, color1))
+        }
+        if (letters2.isNotBlank() && (ends2 || starts2 || contains2)) {
+            add(FilterConfig(letters2.trim().lowercase(), ends2, starts2, contains2, mode2, color2))
         }
     }
 
     fun clearStagedCameraShots() {
-        stagedCameraShots.forEach { shot ->
-            try {
-                shot.file.delete()
-            } catch (_: Exception) {
-            }
-        }
+        stagedCameraShots.forEach { runCatching { it.file.delete() } }
         stagedCameraShots = emptyList()
     }
 
     LaunchedEffect(isDrawerOpen) {
-        if (!isDrawerOpen) {
-            hideTargetLetters = true
-        }
+        if (!isDrawerOpen) hideTargetLetters = true
     }
 
     DisposableEffect(Unit) {
@@ -1916,193 +1640,102 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
             totalPhotosCount = 1
             val reducedCapture = reduceBitmapByPercentage(captured.bitmap, screenshotReductionPercent)
             val displayCapture = scaleBitmapToMaxDimension(reducedCapture, maxDimension)
-            if (reducedCapture !== displayCapture && !reducedCapture.isRecycled) {
-                reducedCapture.recycle()
-            }
+            if (reducedCapture !== displayCapture && !reducedCapture.isRecycled) reducedCapture.recycle()
             previewBitmap = replacePreviewBitmap(previewBitmap, displayCapture)
-            val wasSkipped = dontSaveScreenshotIfNoRedaction && captured.filteredWordsCount == 0
-            summaryResultText = if (wasSkipped) {
-                "0 Words have been filtered (Screenshot not saved)"
+
+            val shotName = "Screenshot_${System.currentTimeMillis()}"
+            if (extractTextInfoOnRedacted) {
+                withContext(Dispatchers.IO) {
+                    val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+                    try {
+                        val visionText = Tasks.await(recognizer.process(InputImage.fromBitmap(captured.bitmap, 0)))
+                        val detectedWords = visionText.textBlocks.flatMap { b -> b.lines.flatMap { l -> l.text.split(Regex("\\s+")) } }
+                            .map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                        saveExtractedTextToDocuments(context, shotName, detectedWords)
+                    } catch (_: Exception) {
+                    } finally {
+                        recognizer.close()
+                    }
+                }
+            }
+
+            summaryResultText = if (extractTextInfoOnRedacted) {
+                "${captured.filteredWordsCount} Words have been filtered (Text info exported)"
             } else {
                 "${captured.filteredWordsCount} Words have been filtered (Screen Capture)"
             }
-            if (!captured.bitmap.isRecycled) {
-                captured.bitmap.recycle()
-            }
+            if (!captured.bitmap.isRecycled) captured.bitmap.recycle()
         }
     }
 
-    val animatedProgressFraction by animateFloatAsState(
-        targetValue = progressFraction,
-        animationSpec = tween(durationMillis = 500, easing = FastOutSlowInEasing),
-        label = "page_progress_easing"
-    )
-
+    val animatedProgressFraction by animateFloatAsState(progressFraction, tween(500, easing = FastOutSlowInEasing), label = "page_progress")
     val targetOffsetX = if (isDrawerOpen) 0 else -(if (drawerWidthPx > 0) drawerWidthPx else 1200)
-    val animatedDrawerOffsetX by animateIntOffsetAsState(
-        targetValue = IntOffset(targetOffsetX, 0),
-        animationSpec = tween(
-            durationMillis = if (isDrawerOpen) 220 else 200,
-            easing = FastOutSlowInEasing
-        ),
-        label = "drawer_slide_offset"
-    )
+    val animatedDrawerOffsetX by animateIntOffsetAsState(IntOffset(targetOffsetX, 0), tween(if (isDrawerOpen) 220 else 200, easing = FastOutSlowInEasing), label = "drawer_offset")
 
     fun persistCurrent(
-        l1: String = letters1,
-        e1: Boolean = ends1,
-        s1: Boolean = starts1,
-        c1: Boolean = contains1,
-        m1: String = mode1,
-        col1: String = color1,
-        l2: String = letters2,
-        e2: Boolean = ends2,
-        s2: Boolean = starts2,
-        c2: Boolean = contains2,
-        m2: String = mode2,
-        col2: String = color2,
-        dim: Int = maxDimension,
-        pdfRes: Int = pdfImageResolution,
-        autoDel: Boolean = autoDeleteOriginal,
-        fiveAngles: Boolean = scanFiveAngles,
-        angles: List<Int> = scanAngles,
-        skipSaveIfZero: Boolean = dontSaveIfNoRedaction,
-        skipScreenshotIfZero: Boolean = dontSaveScreenshotIfNoRedaction,
-        boxScale: Float = boundingBoxScale,
-        screenshotReduction: Int = screenshotReductionPercent,
-        triggerMode: String = accessibilityTriggerMode,
-        separateRoles: Boolean = separateThreeRoleCount,
+        l1: String = letters1, e1: Boolean = ends1, s1: Boolean = starts1, c1: Boolean = contains1, m1: String = mode1, col1: String = color1,
+        l2: String = letters2, e2: Boolean = ends2, s2: Boolean = starts2, c2: Boolean = contains2, m2: String = mode2, col2: String = color2,
+        dim: Int = maxDimension, pdfRes: Int = pdfImageResolution, autoDel: Boolean = autoDeleteOriginal,
+        fiveAngles: Boolean = scanFiveAngles, angles: List<Int> = scanAngles,
+        skipSaveIfZero: Boolean = dontSaveIfNoRedaction, extractInfo: Boolean = extractTextInfoOnRedacted,
+        autoAlphabet: Boolean = alphabetAutoDetect,
+        boxScale: Float = boundingBoxScale, screenshotReduction: Int = screenshotReductionPercent,
+        triggerMode: String = accessibilityTriggerMode, separateRoles: Boolean = separateThreeRoleCount,
         history: List<String> = historyFileNames
     ) {
         savePrefs(
-            context = context,
-            f1 = FilterConfig(l1, e1, s1, c1, m1, col1),
-            f2 = FilterConfig(l2, e2, s2, c2, m2, col2),
-            maxDimension = dim,
-            pdfImageResolution = pdfRes,
-            autoDeleteOriginal = autoDel,
-            scanFiveAngles = fiveAngles,
-            scanAngles = angles,
-            dontSaveIfNoRedaction = skipSaveIfZero,
-            dontSaveScreenshotIfNoRedaction = skipScreenshotIfZero,
-            boundingBoxScale = boxScale,
-            screenshotReductionPercent = screenshotReduction,
-            accessibilityTriggerMode = triggerMode,
-            separateThreeRoleCount = separateRoles,
-            historyFileNames = history
+            context, FilterConfig(l1, e1, s1, c1, m1, col1), FilterConfig(l2, e2, s2, c2, m2, col2),
+            dim, pdfRes, autoDel, fiveAngles, angles, skipSaveIfZero, extractInfo, autoAlphabet,
+            boxScale, screenshotReduction, triggerMode, separateRoles, history
         )
     }
 
-    fun currentSavedSettingsSnapshot(): SavedSettings = SavedSettings(
-        f1 = FilterConfig(letters1, ends1, starts1, contains1, mode1, color1),
-        f2 = FilterConfig(letters2, ends2, starts2, contains2, mode2, color2),
-        maxDimension = maxDimension,
-        pdfImageResolution = pdfImageResolution,
-        autoDeleteOriginal = autoDeleteOriginal,
-        scanFiveAngles = scanFiveAngles,
-        scanAngles = scanAngles,
-        dontSaveIfNoRedaction = dontSaveIfNoRedaction,
-        dontSaveScreenshotIfNoRedaction = dontSaveScreenshotIfNoRedaction,
-        boundingBoxScale = boundingBoxScale,
-        screenshotReductionPercent = screenshotReductionPercent,
-        accessibilityTriggerMode = accessibilityTriggerMode,
-        separateThreeRoleCount = separateThreeRoleCount,
-        historyFileNames = historyFileNames
+    fun currentSavedSettingsSnapshot() = SavedSettings(
+        FilterConfig(letters1, ends1, starts1, contains1, mode1, color1),
+        FilterConfig(letters2, ends2, starts2, contains2, mode2, color2),
+        maxDimension, pdfImageResolution, autoDeleteOriginal, scanFiveAngles, scanAngles,
+        dontSaveIfNoRedaction, extractTextInfoOnRedacted, alphabetAutoDetect, boundingBoxScale,
+        screenshotReductionPercent, accessibilityTriggerMode, separateThreeRoleCount, historyFileNames
     )
 
-    val exportSettingsLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/json")
-    ) { uri: Uri? ->
+    val exportSettingsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch(Dispatchers.IO) {
-            try {
+            runCatching {
                 val json = exportSettingsToJson(currentSavedSettingsSnapshot())
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(json.toByteArray(Charsets.UTF_8))
-                }
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(context, "Settings exported", Toast.LENGTH_SHORT).show()
-                }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(context, "Export failed: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
-                }
+                context.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                withContext(Dispatchers.Main) { Toast.makeText(context, "Settings exported", Toast.LENGTH_SHORT).show() }
+            }.onFailure { e ->
+                withContext(Dispatchers.Main) { Toast.makeText(context, "Export failed: ${e.localizedMessage}", Toast.LENGTH_SHORT).show() }
             }
         }
     }
 
-    val importSettingsLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
+    val importSettingsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch(Dispatchers.IO) {
-            try {
-                val raw = context.contentResolver.openInputStream(uri)?.use { input ->
-                    input.bufferedReader(Charsets.UTF_8).readText()
-                } ?: throw IllegalStateException("Empty file")
+            runCatching {
+                val raw = context.contentResolver.openInputStream(uri)?.use { it.bufferedReader(Charsets.UTF_8).readText() } ?: error("Empty file")
                 val imported = importSettingsFromJson(raw, currentSavedSettingsSnapshot())
                 withContext(Dispatchers.Main) {
-                    letters1 = imported.f1.letters
-                    ends1 = imported.f1.endsWith
-                    starts1 = imported.f1.startsWith
-                    contains1 = imported.f1.contains
-                    mode1 = imported.f1.mode
-                    color1 = imported.f1.colorName
-                    letters2 = imported.f2.letters
-                    ends2 = imported.f2.endsWith
-                    starts2 = imported.f2.startsWith
-                    contains2 = imported.f2.contains
-                    mode2 = imported.f2.mode
-                    color2 = imported.f2.colorName
-                    maxDimension = imported.maxDimension
-                    pdfImageResolution = imported.pdfImageResolution
-                    autoDeleteOriginal = imported.autoDeleteOriginal
-                    scanFiveAngles = imported.scanFiveAngles
-                    scanAngles = imported.scanAngles
-                    dontSaveIfNoRedaction = imported.dontSaveIfNoRedaction
-                    dontSaveScreenshotIfNoRedaction = imported.dontSaveScreenshotIfNoRedaction
-                    boundingBoxScale = imported.boundingBoxScale
-                    screenshotReductionPercent = imported.screenshotReductionPercent
-                    accessibilityTriggerMode = imported.accessibilityTriggerMode
-                    separateThreeRoleCount = imported.separateThreeRoleCount
-                    persistCurrent(
-                        l1 = imported.f1.letters,
-                        e1 = imported.f1.endsWith,
-                        s1 = imported.f1.startsWith,
-                        c1 = imported.f1.contains,
-                        m1 = imported.f1.mode,
-                        col1 = imported.f1.colorName,
-                        l2 = imported.f2.letters,
-                        e2 = imported.f2.endsWith,
-                        s2 = imported.f2.startsWith,
-                        c2 = imported.f2.contains,
-                        m2 = imported.f2.mode,
-                        col2 = imported.f2.colorName,
-                        dim = imported.maxDimension,
-                        pdfRes = imported.pdfImageResolution,
-                        autoDel = imported.autoDeleteOriginal,
-                        fiveAngles = imported.scanFiveAngles,
-                        angles = imported.scanAngles,
-                        skipSaveIfZero = imported.dontSaveIfNoRedaction,
-                        skipScreenshotIfZero = imported.dontSaveScreenshotIfNoRedaction,
-                        boxScale = imported.boundingBoxScale,
-                        screenshotReduction = imported.screenshotReductionPercent,
-                        triggerMode = imported.accessibilityTriggerMode,
-                        separateRoles = imported.separateThreeRoleCount
-                    )
+                    letters1 = imported.f1.letters; ends1 = imported.f1.endsWith; starts1 = imported.f1.startsWith; contains1 = imported.f1.contains; mode1 = imported.f1.mode; color1 = imported.f1.colorName
+                    letters2 = imported.f2.letters; ends2 = imported.f2.endsWith; starts2 = imported.f2.startsWith; contains2 = imported.f2.contains; mode2 = imported.f2.mode; color2 = imported.f2.colorName
+                    maxDimension = imported.maxDimension; pdfImageResolution = imported.pdfImageResolution; autoDeleteOriginal = imported.autoDeleteOriginal
+                    scanFiveAngles = imported.scanFiveAngles; scanAngles = imported.scanAngles
+                    dontSaveIfNoRedaction = imported.dontSaveIfNoRedaction; extractTextInfoOnRedacted = imported.extractTextInfoOnRedacted
+                    alphabetAutoDetect = imported.alphabetAutoDetect
+                    boundingBoxScale = imported.boundingBoxScale; screenshotReductionPercent = imported.screenshotReductionPercent
+                    accessibilityTriggerMode = imported.accessibilityTriggerMode; separateThreeRoleCount = imported.separateThreeRoleCount
+                    persistCurrent()
                     Toast.makeText(context, "Settings imported", Toast.LENGTH_SHORT).show()
                 }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(context, "Import failed: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
-                }
+            }.onFailure { e ->
+                withContext(Dispatchers.Main) { Toast.makeText(context, "Import failed: ${e.localizedMessage}", Toast.LENGTH_SHORT).show() }
             }
         }
     }
 
-    val deletePermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartIntentSenderForResult()
-    ) { result ->
+    val deletePermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         val toRemove = pendingDeleteUris
         pendingDeleteUris = emptyList()
         if (result.resultCode == Activity.RESULT_OK && toRemove.isNotEmpty()) {
@@ -2116,18 +1749,8 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         }
     }
 
-    val cameraPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) {
-            isCameraUiOpen = true
-        } else {
-            Toast.makeText(
-                context,
-                "Camera permission is required to open the camera UI",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) isCameraUiOpen = true else Toast.makeText(context, "Camera permission is required", Toast.LENGTH_SHORT).show()
     }
 
     val totalSelectedItems = when (selectionSource) {
@@ -2135,31 +1758,6 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         SelectionSource.CAMERA_QUEUE -> stagedCameraShots.size
         SelectionSource.DOCUMENT -> docPageCount
         SelectionSource.NONE -> 0
-    }
-
-    fun handleGearPressed() {
-        showAdvanceSettings = !showAdvanceSettings
-        if (!showAdvanceSettings) {
-            hideTargetLetters = true
-        }
-    }
-
-    fun closeDrawerImmediately() {
-        hideTargetLetters = true
-        showAdvanceSettings = false
-        isDrawerOpen = false
-    }
-
-    fun openCameraWithPermissionCheck() {
-        val granted = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.CAMERA
-        ) == PackageManager.PERMISSION_GRANTED
-        if (granted) {
-            isCameraUiOpen = true
-        } else {
-            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-        }
     }
 
     fun startRedactionBatch() {
@@ -2181,7 +1779,9 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         val shouldDeleteOriginals = autoDeleteOriginal && sourceSnapshot == SelectionSource.IMAGES
         val shouldScanAngles = scanFiveAngles
         val anglesSnapshot = scanAngles.toList()
-        val shouldSkipZeroRedactionSave = dontSaveIfNoRedaction && sourceSnapshot == SelectionSource.IMAGES
+        val shouldSkipZeroRedactionSave = dontSaveIfNoRedaction
+        val shouldExtractTextInfo = extractTextInfoOnRedacted
+        val shouldAutoAlphabet = alphabetAutoDetect
         val activeBoxScale = boundingBoxScale
         val shouldSeparateRoles = separateThreeRoleCount
 
@@ -2194,10 +1794,14 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         totalPhotosCount = total
 
         scope.launch(Dispatchers.IO) {
+            if (shouldAutoAlphabet) {
+                EnglishDictionaryHelper.ensureLoaded(context)
+            }
             var totalStarts = 0
             var totalEnds = 0
             var totalContains = 0
             var skippedZeroCount = 0
+            var extractedDocsCount = 0
             val directlyDeletedUris = mutableListOf<Uri>()
             val needsPermissionUris = mutableListOf<Uri>()
             val recordedNames = mutableListOf<String>()
@@ -2210,27 +1814,24 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                     try {
                         val sourceBmp = when (sourceSnapshot) {
                             SelectionSource.IMAGES, SelectionSource.FOLDER_IMAGES ->
-                                loadSafeScaledBitmap(context, urisSnapshot[index], maxDimension = targetMaxDim)
+                                loadSafeScaledBitmap(context, urisSnapshot[index], targetMaxDim)
                             SelectionSource.CAMERA_QUEUE ->
-                                loadSafeScaledBitmap(context, cameraShotsSnapshot[index].uri, maxDimension = targetMaxDim)
+                                loadSafeScaledBitmap(context, cameraShotsSnapshot[index].uri, targetMaxDim)
                             SelectionSource.DOCUMENT ->
-                                docUriSnapshot?.let {
-                                    renderDocumentPageBitmap(context, it, index, targetDimension = targetPdfRes)
-                                }
+                                docUriSnapshot?.let { renderDocumentPageBitmap(context, it, index, targetPdfRes) }
                             SelectionSource.NONE -> null
                         }
                         bmp = sourceBmp
 
                         if (sourceBmp != null) {
-                            val (redactedBmp, breakdown) =
-                                redactBitmapWithBreakdown(
-                                    recognizer = recognizer,
-                                    source = sourceBmp,
-                                    filters = activeFilters,
-                                    boundingBoxScale = activeBoxScale,
-                                    scanAnglesEnabled = shouldScanAngles,
-                                    scanAngles = anglesSnapshot
-                                )
+                            val (redactedBmp, breakdown) = redactBitmapWithBreakdown(
+                                recognizer = recognizer,
+                                source = sourceBmp,
+                                filters = activeFilters,
+                                boundingBoxScale = activeBoxScale,
+                                scanAnglesEnabled = shouldScanAngles,
+                                scanAngles = anglesSnapshot
+                            )
                             processed = redactedBmp
                             totalStarts += breakdown.startsWithCount
                             totalEnds += breakdown.endsWithCount
@@ -2239,24 +1840,27 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                             if (shouldSkipZeroRedactionSave && breakdown.totalCount == 0) {
                                 skippedZeroCount++
                             } else {
-                                val prefix = if (sourceSnapshot == SelectionSource.CAMERA_QUEUE) {
-                                    "Redacted_Camera"
-                                } else {
-                                    "Redacted"
-                                }
-                                val filename = "${prefix}_${System.currentTimeMillis()}_${index + 1}.png"
-                                saveImageToPictures(context, filename) { out ->
-                                    redactedBmp.compress(Bitmap.CompressFormat.PNG, 100, out)
-                                }
+                                val prefix = if (sourceSnapshot == SelectionSource.CAMERA_QUEUE) "Redacted_Camera" else "Redacted"
+                                val baseName = "${prefix}_${System.currentTimeMillis()}_${index + 1}"
+                                val filename = "$baseName.png"
+                                saveImageToPictures(context, filename) { out -> redactedBmp.compress(Bitmap.CompressFormat.PNG, 100, out) }
                                 recordedNames.add(filename)
+
+                                if (shouldExtractTextInfo) {
+                                    val visionText = Tasks.await(recognizer.process(InputImage.fromBitmap(sourceBmp, 0)))
+                                    val detectedWords = visionText.textBlocks
+                                        .flatMap { b -> b.lines.flatMap { l -> l.text.split(Regex("\\s+")) } }
+                                        .map { it.trim() }
+                                        .filter { it.isNotEmpty() }
+                                        .distinct()
+                                    saveExtractedTextToDocuments(context, baseName, detectedWords)
+                                    extractedDocsCount++
+                                }
 
                                 if (shouldDeleteOriginals && index in urisSnapshot.indices) {
                                     val sourceUri = urisSnapshot[index]
-                                    if (tryDeleteDirectly(context, sourceUri)) {
-                                        directlyDeletedUris.add(sourceUri)
-                                    } else {
-                                        needsPermissionUris.add(resolveMediaStoreImageUri(context, sourceUri))
-                                    }
+                                    if (tryDeleteDirectly(context, sourceUri)) directlyDeletedUris.add(sourceUri)
+                                    else needsPermissionUris.add(resolveMediaStoreImageUri(context, sourceUri))
                                 }
                             }
 
@@ -2269,40 +1873,25 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                             }
                         }
                     } catch (_: Exception) {
-                        // Skip unreadable item without aborting batch
                     } finally {
-                        processed?.let {
-                            if (!it.isRecycled) it.recycle()
-                        }
-                        bmp?.let {
-                            if (!it.isRecycled) it.recycle()
-                        }
+                        processed?.let { if (!it.isRecycled) it.recycle() }
+                        bmp?.let { if (!it.isRecycled) it.recycle() }
                     }
 
                     val doneCount = index + 1
-                    val fraction = doneCount.toFloat() / total.toFloat()
-                    val percent = (fraction * 100f).toInt().coerceIn(0, 100)
-
                     withContext(Dispatchers.Main) {
                         photosProcessedCount = doneCount
-                        progressFraction = fraction
-                        progressPercent = percent
+                        progressFraction = doneCount.toFloat() / total.toFloat()
+                        progressPercent = (progressFraction * 100f).toInt().coerceIn(0, 100)
                     }
                 }
 
                 if (sourceSnapshot == SelectionSource.CAMERA_QUEUE) {
-                    cameraShotsSnapshot.forEach { shot ->
-                        try {
-                            shot.file.delete()
-                        } catch (_: Exception) {
-                        }
-                    }
+                    cameraShotsSnapshot.forEach { runCatching { it.file.delete() } }
                 }
 
                 val historyEntries = buildList {
-                    if (sourceSnapshot == SelectionSource.DOCUMENT && !docNameSnapshot.isNullOrBlank()) {
-                        add(docNameSnapshot)
-                    }
+                    if (sourceSnapshot == SelectionSource.DOCUMENT && !docNameSnapshot.isNullOrBlank()) add(docNameSnapshot)
                     addAll(recordedNames)
                 }
                 val updatedHistory = appendRedactedHistoryNames(context, historyEntries)
@@ -2317,26 +1906,13 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                     if (shouldDeleteOriginals) {
                         val remaining = selectedUris.filterNot { it in directlyDeletedUris }
                         selectedUris = remaining
-                        if (remaining.isEmpty()) {
-                            selectionSource = SelectionSource.NONE
-                        }
+                        if (remaining.isEmpty()) selectionSource = SelectionSource.NONE
                         val distinctToDelete = needsPermissionUris.distinct()
                         if (distinctToDelete.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                            try {
-                                val deleteIntent = MediaStore.createDeleteRequest(
-                                    context.contentResolver,
-                                    distinctToDelete
-                                )
+                            runCatching {
+                                val deleteIntent = MediaStore.createDeleteRequest(context.contentResolver, distinctToDelete)
                                 pendingDeleteUris = urisSnapshot
-                                deletePermissionLauncher.launch(
-                                    IntentSenderRequest.Builder(deleteIntent.intentSender).build()
-                                )
-                            } catch (e: Exception) {
-                                Toast.makeText(
-                                    context,
-                                    "Delete prompt failed: ${e.localizedMessage}",
-                                    Toast.LENGTH_LONG
-                                ).show()
+                                deletePermissionLauncher.launch(IntentSenderRequest.Builder(deleteIntent.intentSender).build())
                             }
                         }
                     }
@@ -2346,21 +1922,17 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                     } else {
                         "$totalFilteredWords Words have been filtered"
                     }
-                    summaryResultText = if (skippedZeroCount > 0) {
-                        "$baseSummary ($skippedZeroCount not saved)"
-                    } else {
-                        baseSummary
+                    val notes = buildList {
+                        if (skippedZeroCount > 0) add("$skippedZeroCount not saved")
+                        if (extractedDocsCount > 0) add("$extractedDocsCount .txt saved")
                     }
+                    summaryResultText = if (notes.isNotEmpty()) "$baseSummary (${notes.joinToString(", ")})" else baseSummary
                 }
             } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(context, "Error: ${e.localizedMessage}", Toast.LENGTH_SHORT).show()
-                }
+                withContext(Dispatchers.Main) { Toast.makeText(context, "Error: ${e.localizedMessage}", Toast.LENGTH_SHORT).show() }
             } finally {
                 recognizer.close()
-                withContext(Dispatchers.Main) {
-                    isProcessing = false
-                }
+                withContext(Dispatchers.Main) { isProcessing = false }
             }
         }
     }
@@ -2372,7 +1944,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
             onCapturePhoto = { file, savedUri ->
                 val targetMaxDim = maxDimension
                 scope.launch(Dispatchers.IO) {
-                    val thumb = loadSafeScaledBitmap(context, savedUri, maxDimension = targetMaxDim)
+                    val thumb = loadSafeScaledBitmap(context, savedUri, targetMaxDim)
                     withContext(Dispatchers.Main) {
                         PptxSlideCache.clear()
                         selectedUris = emptyList()
@@ -2380,7 +1952,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                         selectedDocFileName = null
                         docPageCount = 0
                         selectionSource = SelectionSource.CAMERA_QUEUE
-                        stagedCameraShots = stagedCameraShots + StagedCameraShot(file = file, uri = savedUri)
+                        stagedCameraShots = stagedCameraShots + StagedCameraShot(file, savedUri)
                         currentIndex = stagedCameraShots.lastIndex
                         summaryResultText = ""
                         showProgressUi = false
@@ -2388,10 +1960,7 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                     }
                 }
             },
-            onConfirmOk = {
-                isCameraUiOpen = false
-                startRedactionBatch()
-            },
+            onConfirmOk = { isCameraUiOpen = false; startRedactionBatch() },
             onCancelAll = {
                 isCameraUiOpen = false
                 clearStagedCameraShots()
@@ -2407,118 +1976,65 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
 
     if (activeColorDialogTarget != null) {
         ColorPickerDialog(
-            onSelectColor = { chosenColor ->
-                if (activeColorDialogTarget == 1) {
-                    color1 = chosenColor
-                    persistCurrent(col1 = chosenColor)
-                } else if (activeColorDialogTarget == 2) {
-                    color2 = chosenColor
-                    persistCurrent(col2 = chosenColor)
-                }
+            onSelectColor = { chosen ->
+                if (activeColorDialogTarget == 1) { color1 = chosen; persistCurrent(col1 = chosen) }
+                else if (activeColorDialogTarget == 2) { color2 = chosen; persistCurrent(col2 = chosen) }
             },
             onDismiss = { activeColorDialogTarget = null }
         )
     }
 
-    val multiPhotoPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = MAX_SELECTED_PHOTOS)
-    ) { uris: List<Uri> ->
+    val multiPhotoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_SELECTED_PHOTOS)) { uris: List<Uri> ->
         if (uris.isNotEmpty()) {
-            PptxSlideCache.clear()
-            clearStagedCameraShots()
-            selectionSource = SelectionSource.IMAGES
-            selectedUris = uris.take(MAX_SELECTED_PHOTOS)
-            selectedDocUri = null
-            selectedDocFileName = null
-            docPageCount = 0
-            currentIndex = 0
-            summaryResultText = ""
-            showProgressUi = false
-            val nextPreview = loadSafeScaledBitmap(context, selectedUris[0], maxDimension = maxDimension)
-            previewBitmap = replacePreviewBitmap(previewBitmap, nextPreview)
+            PptxSlideCache.clear(); clearStagedCameraShots()
+            selectionSource = SelectionSource.IMAGES; selectedUris = uris.take(MAX_SELECTED_PHOTOS)
+            selectedDocUri = null; selectedDocFileName = null; docPageCount = 0; currentIndex = 0
+            summaryResultText = ""; showProgressUi = false
+            previewBitmap = replacePreviewBitmap(previewBitmap, loadSafeScaledBitmap(context, selectedUris[0], maxDimension))
         }
     }
 
-    val folderPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocumentTree()
-    ) { treeUri: Uri? ->
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri: Uri? ->
         if (treeUri != null) {
             scope.launch(Dispatchers.IO) {
-                val foundImages = collectImageUrisFromFolder(context, treeUri)
-                val firstPreview = if (foundImages.isNotEmpty()) {
-                    loadSafeScaledBitmap(context, foundImages[0], maxDimension = maxDimension)
-                } else {
-                    null
-                }
+                val found = collectImageUrisFromFolder(context, treeUri)
+                val first = found.firstOrNull()?.let { loadSafeScaledBitmap(context, it, maxDimension) }
                 withContext(Dispatchers.Main) {
-                    if (foundImages.isNotEmpty() && firstPreview != null) {
-                        PptxSlideCache.clear()
-                        clearStagedCameraShots()
-                        selectionSource = SelectionSource.FOLDER_IMAGES
-                        selectedUris = foundImages
-                        selectedDocUri = null
-                        selectedDocFileName = null
-                        docPageCount = 0
-                        currentIndex = 0
-                        summaryResultText = ""
-                        showProgressUi = false
-                        previewBitmap = replacePreviewBitmap(previewBitmap, firstPreview)
+                    if (found.isNotEmpty() && first != null) {
+                        PptxSlideCache.clear(); clearStagedCameraShots()
+                        selectionSource = SelectionSource.FOLDER_IMAGES; selectedUris = found
+                        selectedDocUri = null; selectedDocFileName = null; docPageCount = 0; currentIndex = 0
+                        summaryResultText = ""; showProgressUi = false
+                        previewBitmap = replacePreviewBitmap(previewBitmap, first)
                     } else {
-                        Toast.makeText(
-                            context,
-                            "No images found in selected folder",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                        Toast.makeText(context, "No images found in selected folder", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
         }
     }
 
-    val documentPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? ->
+    val documentPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) {
             scope.launch(Dispatchers.IO) {
-                try {
+                runCatching {
                     val docName = resolveDisplayFileName(context, uri, "Document")
-                    if (!isPdfUri(context, uri)) {
-                        PptxSlideCache.getOrLoad(context, uri)
-                    }
+                    if (!isPdfUri(context, uri)) PptxSlideCache.getOrLoad(context, uri)
                     val pages = inspectDocumentPageCount(context, uri)
-                    val firstPreview = if (pages > 0) {
-                        renderDocumentPageBitmap(context, uri, pageIndex = 0, targetDimension = maxDimension)
-                    } else {
-                        null
-                    }
+                    val first = if (pages > 0) renderDocumentPageBitmap(context, uri, 0, maxDimension) else null
                     withContext(Dispatchers.Main) {
-                        if (pages > 0 && firstPreview != null) {
+                        if (pages > 0 && first != null) {
                             clearStagedCameraShots()
-                            selectionSource = SelectionSource.DOCUMENT
-                            selectedDocUri = uri
-                            selectedDocFileName = docName
-                            selectedUris = emptyList()
-                            docPageCount = pages
-                            currentIndex = 0
-                            summaryResultText = ""
-                            showProgressUi = false
-                            previewBitmap = replacePreviewBitmap(previewBitmap, firstPreview)
+                            selectionSource = SelectionSource.DOCUMENT; selectedDocUri = uri; selectedDocFileName = docName
+                            selectedUris = emptyList(); docPageCount = pages; currentIndex = 0
+                            summaryResultText = ""; showProgressUi = false
+                            previewBitmap = replacePreviewBitmap(previewBitmap, first)
                         } else {
-                            Toast.makeText(
-                                context,
-                                "Unsupported or empty PDF/PPTX",
-                                Toast.LENGTH_SHORT
-                            ).show()
+                            Toast.makeText(context, "Unsupported or empty PDF/PPTX", Toast.LENGTH_SHORT).show()
                         }
                     }
-                } catch (e: Exception) {
-                    withContext(Dispatchers.Main) {
-                        Toast.makeText(
-                            context,
-                            "Error: ${e.localizedMessage}",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
+                }.onFailure { e ->
+                    withContext(Dispatchers.Main) { Toast.makeText(context, "Error: ${e.localizedMessage}", Toast.LENGTH_SHORT).show() }
                 }
             }
         }
@@ -2526,644 +2042,188 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(16.dp)
-                .verticalScroll(rememberScrollState()),
+            modifier = Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                ThreeBarsMenuButton(
-                    onClick = { isDrawerOpen = true },
-                    enabled = !isProcessing
-                )
-
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                ThreeBarsMenuButton(onClick = { isDrawerOpen = true }, enabled = !isProcessing)
                 TopRightCameraLogoButton(
-                    onClick = { openCameraWithPermissionCheck() },
+                    onClick = {
+                        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) isCameraUiOpen = true
+                        else cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                    },
                     enabled = !isProcessing
                 )
             }
 
-            Button(
-                onClick = {
-                    multiPhotoPicker.launch(
-                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                    )
-                },
-                enabled = !isProcessing,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp)
-            ) {
+            Button(onClick = { multiPhotoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, enabled = !isProcessing, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
                 Text("Select Image")
             }
-
-            OutlinedButton(
-                onClick = {
-                    documentPicker.launch(
-                        arrayOf(
-                            "application/pdf",
-                            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-                        )
-                    )
-                },
-                enabled = !isProcessing,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp)
-            ) {
+            OutlinedButton(onClick = { documentPicker.launch(arrayOf("application/pdf", "application/vnd.openxmlformats-officedocument.presentationml.presentation")) }, enabled = !isProcessing, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
                 Text("Select PDF / PPTX")
             }
-
-            OutlinedButton(
-                onClick = { folderPicker.launch(null) },
-                enabled = !isProcessing,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp)
-            ) {
+            OutlinedButton(onClick = { folderPicker.launch(null) }, enabled = !isProcessing, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
                 Text("Select Photos In Files")
             }
 
             if (selectionSource == SelectionSource.CAMERA_QUEUE && stagedCameraShots.isNotEmpty()) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    color = androidx.compose.ui.graphics.Color(0xFF151820),
-                    border = BorderStroke(1.dp, androidx.compose.ui.graphics.Color(0xFF282E3D))
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Text(
-                            text = "${stagedCameraShots.size} camera photo(s) staged for redaction",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = androidx.compose.ui.graphics.Color.White
-                        )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Button(
-                                onClick = { startRedactionBatch() },
-                                enabled = !isProcessing,
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text("OK")
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    clearStagedCameraShots()
-                                    if (selectionSource == SelectionSource.CAMERA_QUEUE) {
-                                        selectionSource = SelectionSource.NONE
-                                        currentIndex = 0
-                                        previewBitmap = replacePreviewBitmap(previewBitmap, null)
-                                    }
-                                },
-                                enabled = !isProcessing,
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text("Clear")
-                            }
+                Surface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), color = androidx.compose.ui.graphics.Color(0xFF151820), border = BorderStroke(1.dp, androidx.compose.ui.graphics.Color(0xFF282E3D))) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("${stagedCameraShots.size} camera photo(s) staged for redaction", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = androidx.compose.ui.graphics.Color.White)
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = { startRedactionBatch() }, enabled = !isProcessing, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp)) { Text("OK") }
+                            OutlinedButton(onClick = { clearStagedCameraShots(); selectionSource = SelectionSource.NONE; currentIndex = 0; previewBitmap = replacePreviewBitmap(previewBitmap, null) }, enabled = !isProcessing, modifier = Modifier.weight(1f), shape = RoundedCornerShape(10.dp)) { Text("Clear") }
                         }
                     }
                 }
             }
 
             if (showProgressUi) {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    WavyProgressIndicator(
-                        progress = animatedProgressFraction,
-                        isActiveWave = isProcessing,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = "$progressPercent%",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = androidx.compose.ui.graphics.Color.White
-                        )
-                        Text(
-                            text = "$photosProcessedCount / $totalPhotosCount",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = androidx.compose.ui.graphics.Color.White
-                        )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    WavyProgressIndicator(animatedProgressFraction, isProcessing, Modifier.fillMaxWidth())
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("$progressPercent%", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = androidx.compose.ui.graphics.Color.White)
+                        Text("$photosProcessedCount / $totalPhotosCount", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = androidx.compose.ui.graphics.Color.White)
                     }
                 }
             }
 
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(280.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(androidx.compose.ui.graphics.Color(0xFF1A1D24)),
-                contentAlignment = Alignment.Center
-            ) {
+            Box(modifier = Modifier.fillMaxWidth().height(280.dp).clip(RoundedCornerShape(16.dp)).background(androidx.compose.ui.graphics.Color(0xFF1A1D24)), contentAlignment = Alignment.Center) {
                 val activePreview = previewBitmap
                 if (activePreview != null && !activePreview.isRecycled) {
-                    Image(
-                        bitmap = activePreview.asImageBitmap(),
-                        contentDescription = "Preview",
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Fit
-                    )
+                    Image(activePreview.asImageBitmap(), contentDescription = "Preview", modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
                 }
             }
 
             if (totalSelectedItems > 1) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     OutlinedButton(
                         onClick = {
                             if (currentIndex > 0) {
-                                val targetIdx = currentIndex - 1
-                                currentIndex = targetIdx
+                                val targetIdx = currentIndex - 1; currentIndex = targetIdx
                                 scope.launch(Dispatchers.IO) {
                                     val bmp = when (selectionSource) {
-                                        SelectionSource.IMAGES, SelectionSource.FOLDER_IMAGES ->
-                                            loadSafeScaledBitmap(context, selectedUris[targetIdx], maxDimension)
-                                        SelectionSource.CAMERA_QUEUE ->
-                                            loadSafeScaledBitmap(context, stagedCameraShots[targetIdx].uri, maxDimension)
-                                        SelectionSource.DOCUMENT ->
-                                            selectedDocUri?.let {
-                                                renderDocumentPageBitmap(context, it, targetIdx, maxDimension)
-                                            }
+                                        SelectionSource.IMAGES, SelectionSource.FOLDER_IMAGES -> loadSafeScaledBitmap(context, selectedUris[targetIdx], maxDimension)
+                                        SelectionSource.CAMERA_QUEUE -> loadSafeScaledBitmap(context, stagedCameraShots[targetIdx].uri, maxDimension)
+                                        SelectionSource.DOCUMENT -> selectedDocUri?.let { renderDocumentPageBitmap(context, it, targetIdx, maxDimension) }
                                         SelectionSource.NONE -> null
                                     }
-                                    withContext(Dispatchers.Main) {
-                                        if (bmp != null) {
-                                            previewBitmap = replacePreviewBitmap(previewBitmap, bmp)
-                                        }
-                                    }
+                                    withContext(Dispatchers.Main) { if (bmp != null) previewBitmap = replacePreviewBitmap(previewBitmap, bmp) }
                                 }
                             }
                         },
                         enabled = currentIndex > 0 && !isProcessing
-                    ) {
-                        Text("< Prev")
-                    }
-
-                    Text(
-                        text = "${currentIndex + 1} / $totalSelectedItems",
-                        color = androidx.compose.ui.graphics.Color.White,
-                        fontWeight = FontWeight.SemiBold
-                    )
-
+                    ) { Text("< Prev") }
+                    Text("${currentIndex + 1} / $totalSelectedItems", color = androidx.compose.ui.graphics.Color.White, fontWeight = FontWeight.SemiBold)
                     OutlinedButton(
                         onClick = {
                             if (currentIndex < totalSelectedItems - 1) {
-                                val targetIdx = currentIndex + 1
-                                currentIndex = targetIdx
+                                val targetIdx = currentIndex + 1; currentIndex = targetIdx
                                 scope.launch(Dispatchers.IO) {
                                     val bmp = when (selectionSource) {
-                                        SelectionSource.IMAGES, SelectionSource.FOLDER_IMAGES ->
-                                            loadSafeScaledBitmap(context, selectedUris[targetIdx], maxDimension)
-                                        SelectionSource.CAMERA_QUEUE ->
-                                            loadSafeScaledBitmap(context, stagedCameraShots[targetIdx].uri, maxDimension)
-                                        SelectionSource.DOCUMENT ->
-                                            selectedDocUri?.let {
-                                                renderDocumentPageBitmap(context, it, targetIdx, maxDimension)
-                                            }
+                                        SelectionSource.IMAGES, SelectionSource.FOLDER_IMAGES -> loadSafeScaledBitmap(context, selectedUris[targetIdx], maxDimension)
+                                        SelectionSource.CAMERA_QUEUE -> loadSafeScaledBitmap(context, stagedCameraShots[targetIdx].uri, maxDimension)
+                                        SelectionSource.DOCUMENT -> selectedDocUri?.let { renderDocumentPageBitmap(context, it, targetIdx, maxDimension) }
                                         SelectionSource.NONE -> null
                                     }
-                                    withContext(Dispatchers.Main) {
-                                        if (bmp != null) {
-                                            previewBitmap = replacePreviewBitmap(previewBitmap, bmp)
-                                        }
-                                    }
+                                    withContext(Dispatchers.Main) { if (bmp != null) previewBitmap = replacePreviewBitmap(previewBitmap, bmp) }
                                 }
                             }
                         },
                         enabled = currentIndex < totalSelectedItems - 1 && !isProcessing
-                    ) {
-                        Text("Next >")
-                    }
+                    ) { Text("Next >") }
                 }
             }
 
-            Button(
-                onClick = { startRedactionBatch() },
-                enabled = !isProcessing && totalSelectedItems > 0,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp)
-            ) {
+            Button(onClick = { startRedactionBatch() }, enabled = !isProcessing && totalSelectedItems > 0, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
                 Text(if (isProcessing) "Processing..." else "Redact ($totalSelectedItems)")
             }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(enabled = !isProcessing) {
-                        val next = !autoDeleteOriginal
-                        autoDeleteOriginal = next
-                        persistCurrent(autoDel = next)
-                    },
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Checkbox(
-                    checked = autoDeleteOriginal,
-                    enabled = !isProcessing,
-                    onCheckedChange = { checked ->
-                        autoDeleteOriginal = checked
-                        persistCurrent(autoDel = checked)
-                    }
-                )
-                Text(
-                    text = "Auto Delete Original Media",
-                    color = androidx.compose.ui.graphics.Color.White,
-                    fontSize = 14.sp
-                )
+            Row(modifier = Modifier.fillMaxWidth().clickable(enabled = !isProcessing) { val next = !autoDeleteOriginal; autoDeleteOriginal = next; persistCurrent(autoDel = next) }, verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = autoDeleteOriginal, enabled = !isProcessing, onCheckedChange = { autoDeleteOriginal = it; persistCurrent(autoDel = it) })
+                Text("Auto Delete Original Media", color = androidx.compose.ui.graphics.Color.White, fontSize = 14.sp)
             }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(enabled = !isProcessing) {
-                        val next = !dontSaveIfNoRedaction
-                        dontSaveIfNoRedaction = next
-                        persistCurrent(skipSaveIfZero = next)
-                    },
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Checkbox(
-                    checked = dontSaveIfNoRedaction,
-                    enabled = !isProcessing,
-                    onCheckedChange = { checked ->
-                        dontSaveIfNoRedaction = checked
-                        persistCurrent(skipSaveIfZero = checked)
-                    }
-                )
-                Text(
-                    text = "Don't Save The Image If No Redaction",
-                    color = androidx.compose.ui.graphics.Color.White,
-                    fontSize = 14.sp
-                )
+            Row(modifier = Modifier.fillMaxWidth().clickable(enabled = !isProcessing) { val next = !dontSaveIfNoRedaction; dontSaveIfNoRedaction = next; persistCurrent(skipSaveIfZero = next) }, verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = dontSaveIfNoRedaction, enabled = !isProcessing, onCheckedChange = { dontSaveIfNoRedaction = it; persistCurrent(skipSaveIfZero = it) })
+                Text("Don't Save The Image If No Redaction", color = androidx.compose.ui.graphics.Color.White, fontSize = 14.sp)
             }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable(enabled = !isProcessing) {
-                        val next = !dontSaveScreenshotIfNoRedaction
-                        dontSaveScreenshotIfNoRedaction = next
-                        persistCurrent(skipScreenshotIfZero = next)
-                    },
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Checkbox(
-                    checked = dontSaveScreenshotIfNoRedaction,
-                    enabled = !isProcessing,
-                    onCheckedChange = { checked ->
-                        dontSaveScreenshotIfNoRedaction = checked
-                        persistCurrent(skipScreenshotIfZero = checked)
-                    }
-                )
-                Text(
-                    text = "Don't Save Screenshot If there's nothing to redact",
-                    color = androidx.compose.ui.graphics.Color.White,
-                    fontSize = 14.sp
-                )
+            Row(modifier = Modifier.fillMaxWidth().clickable(enabled = !isProcessing) { val next = !extractTextInfoOnRedacted; extractTextInfoOnRedacted = next; persistCurrent(extractInfo = next) }, verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = extractTextInfoOnRedacted, enabled = !isProcessing, onCheckedChange = { extractTextInfoOnRedacted = it; persistCurrent(extractInfo = it) })
+                Text("Extract text Info on the redacted image/screenshot", color = androidx.compose.ui.graphics.Color.White, fontSize = 14.sp)
+            }
+
+            Row(modifier = Modifier.fillMaxWidth().clickable(enabled = !isProcessing) { val next = !alphabetAutoDetect; alphabetAutoDetect = next; persistCurrent(autoAlphabet = next) }, verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(checked = alphabetAutoDetect, enabled = !isProcessing, onCheckedChange = { alphabetAutoDetect = it; persistCurrent(autoAlphabet = it) })
+                Text("Alphabet Auto Detection", color = androidx.compose.ui.graphics.Color.White, fontSize = 14.sp)
             }
 
             if (summaryResultText.isNotEmpty()) {
-                Text(
-                    text = summaryResultText,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = androidx.compose.ui.graphics.Color.White
-                )
+                Text(summaryResultText, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = androidx.compose.ui.graphics.Color.White)
             }
 
             ScanFromDifferentAnglesSection(
                 enabled = !isProcessing,
                 checked = scanFiveAngles,
                 angles = scanAngles,
-                onToggleChecked = { next ->
-                    scanFiveAngles = next
-                    persistCurrent(fiveAngles = next)
-                },
-                onAddAngle = { angle ->
-                    val next = (scanAngles + angle).take(MAX_CUSTOM_ANGLES)
-                    scanAngles = next
-                    persistCurrent(angles = next)
-                },
-                onRemoveAngle = { idx ->
-                    if (scanAngles.size > 1 && idx in scanAngles.indices) {
-                        val next = scanAngles.filterIndexed { i, _ -> i != idx }
-                        scanAngles = next
-                        persistCurrent(angles = next)
-                    }
-                }
+                onToggleChecked = { scanFiveAngles = it; persistCurrent(fiveAngles = it) },
+                onAddAngle = { angle -> val next = (scanAngles + angle).take(MAX_CUSTOM_ANGLES); scanAngles = next; persistCurrent(angles = next) },
+                onRemoveAngle = { idx -> if (scanAngles.size > 1 && idx in scanAngles.indices) { val next = scanAngles.filterIndexed { i, _ -> i != idx }; scanAngles = next; persistCurrent(angles = next) } }
             )
         }
 
-        AnimatedVisibility(
-            visible = isDrawerOpen,
-            enter = fadeIn(animationSpec = tween(durationMillis = 180)),
-            exit = fadeOut(animationSpec = tween(durationMillis = 180))
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.55f))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) {
-                        closeDrawerImmediately()
-                    }
-            )
+        AnimatedVisibility(visible = isDrawerOpen, enter = fadeIn(tween(180)), exit = fadeOut(tween(180))) {
+            Box(modifier = Modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black.copy(alpha = 0.55f)).clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { hideTargetLetters = true; showAdvanceSettings = false; isDrawerOpen = false })
         }
 
         Surface(
-            modifier = Modifier
-                .align(Alignment.CenterStart)
-                .fillMaxHeight()
-                .fillMaxWidth(0.84f)
-                .onSizeChanged { drawerWidthPx = it.width }
-                .offset { animatedDrawerOffsetX }
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null
-                ) {},
+            modifier = Modifier.align(Alignment.CenterStart).fillMaxHeight().fillMaxWidth(0.84f).onSizeChanged { drawerWidthPx = it.width }.offset { animatedDrawerOffsetX }.clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {},
             color = androidx.compose.ui.graphics.Color(0xFF151820),
             tonalElevation = 8.dp
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(16.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    GearIconButton(
-                        onClick = { handleGearPressed() },
-                        enabled = true
-                    )
+            Column(modifier = Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                GearIconButton(onClick = { showAdvanceSettings = !showAdvanceSettings; if (!showAdvanceSettings) hideTargetLetters = true }, enabled = true)
+                Button(onClick = { hideTargetLetters = true; showAdvanceSettings = false; isDrawerOpen = false }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) { Text("Home") }
+                OutlinedButton(onClick = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) { Text("Accessibility Button Setup") }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { exportSettingsLauncher.launch("textredactor_settings.json") }, enabled = !isProcessing, modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)) { Text("Export Settings", fontSize = 12.sp, maxLines = 1) }
+                    OutlinedButton(onClick = { importSettingsLauncher.launch(arrayOf("application/json", "text/*")) }, enabled = !isProcessing, modifier = Modifier.weight(1f), shape = RoundedCornerShape(12.dp)) { Text("Import Settings", fontSize = 12.sp, maxLines = 1) }
                 }
-
-                Button(
-                    onClick = { closeDrawerImmediately() },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("Home")
+                OutlinedButton(onClick = { val next = PDF_RESOLUTION_PRESETS[(PDF_RESOLUTION_PRESETS.indexOf(pdfImageResolution) + 1) % PDF_RESOLUTION_PRESETS.size]; pdfImageResolution = next; persistCurrent(pdfRes = next) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) { Text("Image Resolution: $pdfImageResolution") }
+                OutlinedButton(onClick = { val next = DIMENSION_PRESETS[(DIMENSION_PRESETS.indexOf(maxDimension) + 1) % DIMENSION_PRESETS.size]; maxDimension = next; persistCurrent(dim = next) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) { Text("ChangeMaxDimension: $maxDimension") }
+                ScreenshotResolutionRow(screenshotReductionPercent) {
+                    val next = SCREENSHOT_REDUCTION_PERCENT_PRESETS[(SCREENSHOT_REDUCTION_PERCENT_PRESETS.indexOf(screenshotReductionPercent) + 1) % SCREENSHOT_REDUCTION_PERCENT_PRESETS.size]
+                    screenshotReductionPercent = next; persistCurrent(screenshotReduction = next)
                 }
-
-                OutlinedButton(
-                    onClick = {
-                        context.startActivity(
-                            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        )
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("Accessibility Button Setup")
-                }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = { exportSettingsLauncher.launch("textredactor_settings.json") },
-                        enabled = !isProcessing,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("Export Settings", fontSize = 12.sp, maxLines = 1)
-                    }
-                    OutlinedButton(
-                        onClick = { importSettingsLauncher.launch(arrayOf("application/json", "text/*")) },
-                        enabled = !isProcessing,
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Text("Import Settings", fontSize = 12.sp, maxLines = 1)
-                    }
-                }
-
-                OutlinedButton(
-                    onClick = {
-                        val currentIdx = PDF_RESOLUTION_PRESETS.indexOf(pdfImageResolution)
-                        val nextRes = PDF_RESOLUTION_PRESETS[(currentIdx + 1) % PDF_RESOLUTION_PRESETS.size]
-                        pdfImageResolution = nextRes
-                        persistCurrent(pdfRes = nextRes)
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("Image Resolution: $pdfImageResolution")
-                }
-
-                OutlinedButton(
-                    onClick = {
-                        val currentIdx = DIMENSION_PRESETS.indexOf(maxDimension)
-                        val nextDim = DIMENSION_PRESETS[(currentIdx + 1) % DIMENSION_PRESETS.size]
-                        maxDimension = nextDim
-                        persistCurrent(dim = nextDim)
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
-                    Text("ChangeMaxDimension: $maxDimension")
-                }
-
-                ScreenshotResolutionRow(
-                    reductionPercent = screenshotReductionPercent,
-                    onCycleReduction = {
-                        val currentIdx = SCREENSHOT_REDUCTION_PERCENT_PRESETS.indexOf(screenshotReductionPercent)
-                        val nextReduction = SCREENSHOT_REDUCTION_PERCENT_PRESETS[
-                            (currentIdx + 1) % SCREENSHOT_REDUCTION_PERCENT_PRESETS.size
-                        ]
-                        screenshotReductionPercent = nextReduction
-                        persistCurrent(screenshotReduction = nextReduction)
-                    }
-                )
 
                 if (showAdvanceSettings) {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
-                        color = androidx.compose.ui.graphics.Color(0xFF1B1F29)
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "Show words",
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = androidx.compose.ui.graphics.Color.White
-                                )
-                                EyeIconButton(
-                                    isClosed = hideTargetLetters,
-                                    onClick = { hideTargetLetters = !hideTargetLetters }
-                                )
+                    Surface(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), color = androidx.compose.ui.graphics.Color(0xFF1B1F29)) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text("Show words", fontSize = 14.sp, fontWeight = FontWeight.SemiBold, color = androidx.compose.ui.graphics.Color.White)
+                                EyeIconButton(hideTargetLetters) { hideTargetLetters = !hideTargetLetters }
                             }
-
-                            FilterEditorSection(
-                                label = "Target 1",
-                                letters = letters1,
-                                hideLetters = hideTargetLetters,
-                                onLettersChange = {
-                                    letters1 = it
-                                    persistCurrent(l1 = it)
-                                },
-                                endsWith = ends1,
-                                startsWith = starts1,
-                                contains = contains1,
-                                onToggleEnds = {
-                                    val nextEnds = !ends1
-                                    val nextContains = if (nextEnds) false else contains1
-                                    ends1 = nextEnds
-                                    contains1 = nextContains
-                                    persistCurrent(e1 = nextEnds, c1 = nextContains)
-                                },
-                                onToggleStarts = {
-                                    val nextStarts = !starts1
-                                    val nextContains = if (nextStarts) false else contains1
-                                    starts1 = nextStarts
-                                    contains1 = nextContains
-                                    persistCurrent(s1 = nextStarts, c1 = nextContains)
-                                },
-                                onToggleContains = {
-                                    val nextContains = !contains1
-                                    val nextEnds = if (nextContains) false else ends1
-                                    val nextStarts = if (nextContains) false else starts1
-                                    contains1 = nextContains
-                                    ends1 = nextEnds
-                                    starts1 = nextStarts
-                                    persistCurrent(e1 = nextEnds, s1 = nextStarts, c1 = nextContains)
-                                },
-                                mode = mode1,
-                                onModeChange = {
-                                    mode1 = it
-                                    persistCurrent(m1 = it)
-                                },
-                                onOpenColorDialog = { activeColorDialogTarget = 1 }
+                            FilterEditorSection("Target 1", letters1, hideTargetLetters, { letters1 = it; persistCurrent(l1 = it) }, ends1, starts1, contains1,
+                                { val e = !ends1; val c = if (e) false else contains1; ends1 = e; contains1 = c; persistCurrent(e1 = e, c1 = c) },
+                                { val s = !starts1; val c = if (s) false else contains1; starts1 = s; contains1 = c; persistCurrent(s1 = s, c1 = c) },
+                                { val c = !contains1; val e = if (c) false else ends1; val s = if (c) false else starts1; contains1 = c; ends1 = e; starts1 = s; persistCurrent(e1 = e, s1 = s, c1 = c) },
+                                mode1, { mode1 = it; persistCurrent(m1 = it) }, { activeColorDialogTarget = 1 }
                             )
-
                             HorizontalDivider(color = androidx.compose.ui.graphics.Color(0xFF2D3340))
-
-                            FilterEditorSection(
-                                label = "Target 2",
-                                letters = letters2,
-                                hideLetters = hideTargetLetters,
-                                onLettersChange = {
-                                    letters2 = it
-                                    persistCurrent(l2 = it)
-                                },
-                                endsWith = ends2,
-                                startsWith = starts2,
-                                contains = contains2,
-                                onToggleEnds = {
-                                    val nextEnds = !ends2
-                                    val nextContains = if (nextEnds) false else contains2
-                                    ends2 = nextEnds
-                                    contains2 = nextContains
-                                    persistCurrent(e2 = nextEnds, c2 = nextContains)
-                                },
-                                onToggleStarts = {
-                                    val nextStarts = !starts2
-                                    val nextContains = if (nextStarts) false else contains2
-                                    starts2 = nextStarts
-                                    contains2 = nextContains
-                                    persistCurrent(s2 = nextStarts, c2 = nextContains)
-                                },
-                                onToggleContains = {
-                                    val nextContains = !contains2
-                                    val nextEnds = if (nextContains) false else ends2
-                                    val nextStarts = if (nextContains) false else starts2
-                                    contains2 = nextContains
-                                    ends2 = nextEnds
-                                    starts2 = nextStarts
-                                    persistCurrent(e2 = nextEnds, s2 = nextStarts, c2 = nextContains)
-                                },
-                                mode = mode2,
-                                onModeChange = {
-                                    mode2 = it
-                                    persistCurrent(m2 = it)
-                                },
-                                onOpenColorDialog = { activeColorDialogTarget = 2 }
+                            FilterEditorSection("Target 2", letters2, hideTargetLetters, { letters2 = it; persistCurrent(l2 = it) }, ends2, starts2, contains2,
+                                { val e = !ends2; val c = if (e) false else contains2; ends2 = e; contains2 = c; persistCurrent(e2 = e, c2 = c) },
+                                { val s = !starts2; val c = if (s) false else contains2; starts2 = s; contains2 = c; persistCurrent(s2 = s, c2 = c) },
+                                { val c = !contains2; val e = if (c) false else ends2; val s = if (c) false else starts2; contains2 = c; ends2 = e; starts2 = s; persistCurrent(e2 = e, s2 = s, c2 = c) },
+                                mode2, { mode2 = it; persistCurrent(m2 = it) }, { activeColorDialogTarget = 2 }
                             )
-
                             HorizontalDivider(color = androidx.compose.ui.graphics.Color(0xFF2D3340))
-
-                            BoundingBoxSizeSliderControl(
-                                selectedValue = boundingBoxScale,
-                                steps = BOUNDING_BOX_SCALE_STEPS,
-                                onValueChange = { chosenScale ->
-                                    boundingBoxScale = chosenScale
-                                    persistCurrent(boxScale = chosenScale)
-                                }
-                            )
-
+                            BoundingBoxSizeSliderControl(boundingBoxScale, BOUNDING_BOX_SCALE_STEPS) { boundingBoxScale = it; persistCurrent(boxScale = it) }
                             HorizontalDivider(color = androidx.compose.ui.graphics.Color(0xFF2D3340))
-
-                            AccessibilityTriggerModeSelector(
-                                selectedMode = accessibilityTriggerMode,
-                                onSelectMode = { chosenMode ->
-                                    accessibilityTriggerMode = chosenMode
-                                    persistCurrent(triggerMode = chosenMode)
-                                }
-                            )
-
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        val next = !separateThreeRoleCount
-                                        separateThreeRoleCount = next
-                                        persistCurrent(separateRoles = next)
-                                    },
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Checkbox(
-                                    checked = separateThreeRoleCount,
-                                    onCheckedChange = { checked ->
-                                        separateThreeRoleCount = checked
-                                        persistCurrent(separateRoles = checked)
-                                    }
-                                )
-                                Text(
-                                    text = "Separate The 3 Role Count",
-                                    color = androidx.compose.ui.graphics.Color.White,
-                                    fontSize = 14.sp
-                                )
+                            AccessibilityTriggerModeSelector(accessibilityTriggerMode) { accessibilityTriggerMode = it; persistCurrent(triggerMode = it) }
+                            Row(modifier = Modifier.fillMaxWidth().clickable { val next = !separateThreeRoleCount; separateThreeRoleCount = next; persistCurrent(separateRoles = next) }, verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = separateThreeRoleCount, onCheckedChange = { separateThreeRoleCount = it; persistCurrent(separateRoles = it) })
+                                Text("Separate The 3 Role Count", color = androidx.compose.ui.graphics.Color.White, fontSize = 14.sp)
                             }
                         }
                     }
@@ -3175,26 +2235,16 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
 
 private fun isPdfUri(context: Context, uri: Uri): Boolean {
     val mime = context.contentResolver.getType(uri)?.lowercase().orEmpty()
-    val path = uri.toString().lowercase()
-    return mime.contains("pdf") || path.endsWith(".pdf")
+    return mime.contains("pdf") || uri.toString().lowercase().endsWith(".pdf")
 }
 
-private fun inspectDocumentPageCount(context: Context, uri: Uri): Int {
-    return if (isPdfUri(context, uri)) {
-        context.contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
-            PdfRenderer(pfd).use { renderer ->
-                renderer.pageCount
-            }
-        } ?: 0
-    } else {
-        PptxSlideCache.getOrLoad(context, uri).size
-    }
-}
+private fun inspectDocumentPageCount(context: Context, uri: Uri): Int =
+    if (isPdfUri(context, uri)) context.contentResolver.openFileDescriptor(uri, "r")?.use { PdfRenderer(it).use { r -> r.pageCount } } ?: 0
+    else PptxSlideCache.getOrLoad(context, uri).size
 
 private fun extractPptxSlides(context: Context, uri: Uri): List<List<String>> {
     val slideEntries = mutableMapOf<Int, List<String>>()
     val factory = XmlPullParserFactory.newInstance().apply { isNamespaceAware = true }
-
     context.contentResolver.openInputStream(uri)?.use { inputStream ->
         ZipInputStream(inputStream).use { zip ->
             var entry = zip.nextEntry
@@ -3203,93 +2253,51 @@ private fun extractPptxSlides(context: Context, uri: Uri): List<List<String>> {
                     val match = Regex("^ppt/slides/slide(\\d+)\\.xml$").find(entry.name)
                     if (match != null) {
                         val slideNum = match.groupValues[1].toIntOrNull() ?: Int.MAX_VALUE
-                        val bytes = readZipEntryBytes(zip)
-                        val paragraphs = parseSlideParagraphs(factory, bytes)
-                        slideEntries[slideNum] = paragraphs
+                        slideEntries[slideNum] = parseSlideParagraphs(factory, readZipEntryBytes(zip))
                     }
                 }
-                zip.closeEntry()
-                entry = zip.nextEntry
+                zip.closeEntry(); entry = zip.nextEntry
             }
         }
     }
-
     return slideEntries.toSortedMap().values.toList()
 }
 
 private fun readZipEntryBytes(zip: ZipInputStream): ByteArray {
     val out = ByteArrayOutputStream()
-    val buffer = ByteArray(4096)
-    var len = zip.read(buffer)
-    while (len != -1) {
-        out.write(buffer, 0, len)
-        len = zip.read(buffer)
-    }
+    val buf = ByteArray(4096)
+    var len = zip.read(buf)
+    while (len != -1) { out.write(buf, 0, len); len = zip.read(buf) }
     return out.toByteArray()
 }
 
 private fun parseSlideParagraphs(factory: XmlPullParserFactory, xmlBytes: ByteArray): List<String> {
-    val parser = factory.newPullParser()
-    parser.setInput(xmlBytes.inputStream(), "UTF-8")
-
+    val parser = factory.newPullParser().apply { setInput(xmlBytes.inputStream(), "UTF-8") }
     val paragraphs = mutableListOf<String>()
-    val currentLine = StringBuilder()
+    val line = StringBuilder()
     var event = parser.eventType
-
     while (event != XmlPullParser.END_DOCUMENT) {
         when (event) {
-            XmlPullParser.START_TAG -> {
-                if (parser.name == "p") {
-                    currentLine.clear()
-                } else if (parser.name == "t") {
-                    currentLine.append(parser.nextText())
-                }
-            }
-            XmlPullParser.END_TAG -> {
-                if (parser.name == "p") {
-                    val line = currentLine.toString().trim()
-                    if (line.isNotEmpty()) {
-                        paragraphs.add(line)
-                    }
-                }
-            }
+            XmlPullParser.START_TAG -> if (parser.name == "p") line.clear() else if (parser.name == "t") line.append(parser.nextText())
+            XmlPullParser.END_TAG -> if (parser.name == "p") line.toString().trim().takeIf { it.isNotEmpty() }?.let { paragraphs.add(it) }
         }
         event = parser.next()
     }
     return paragraphs
 }
 
-private fun renderDocumentPageBitmap(
-    context: Context,
-    uri: Uri,
-    pageIndex: Int,
-    targetDimension: Int
-): Bitmap? {
-    return if (isPdfUri(context, uri)) {
-        renderPdfPage(context, uri, pageIndex, targetDimension)
-    } else {
-        val slides = PptxSlideCache.getOrLoad(context, uri)
-        val lines = slides.getOrNull(pageIndex) ?: return null
-        renderSlideToBitmap(lines, pageIndex + 1, targetDimension)
-    }
-}
+private fun renderDocumentPageBitmap(context: Context, uri: Uri, pageIndex: Int, targetDimension: Int): Bitmap? =
+    if (isPdfUri(context, uri)) renderPdfPage(context, uri, pageIndex, targetDimension)
+    else PptxSlideCache.getOrLoad(context, uri).getOrNull(pageIndex)?.let { renderSlideToBitmap(it, pageIndex + 1, targetDimension) }
 
-private fun renderPdfPage(
-    context: Context,
-    uri: Uri,
-    pageIndex: Int,
-    targetDimension: Int
-): Bitmap? {
+private fun renderPdfPage(context: Context, uri: Uri, pageIndex: Int, targetDimension: Int): Bitmap? {
     val pfd: ParcelFileDescriptor = context.contentResolver.openFileDescriptor(uri, "r") ?: return null
     pfd.use { descriptor ->
         PdfRenderer(descriptor).use { renderer ->
             if (pageIndex !in 0 until renderer.pageCount) return null
             renderer.openPage(pageIndex).use { page ->
-                val longestSide = maxOf(page.width, page.height).coerceAtLeast(1)
-                val scale = targetDimension.toFloat() / longestSide.toFloat()
-                val w = (page.width * scale).toInt().coerceAtLeast(1)
-                val h = (page.height * scale).toInt().coerceAtLeast(1)
-                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                val scale = targetDimension.toFloat() / maxOf(page.width, page.height).coerceAtLeast(1)
+                val bmp = Bitmap.createBitmap((page.width * scale).toInt().coerceAtLeast(1), (page.height * scale).toInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
                 bmp.eraseColor(Color.WHITE)
                 page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                 return bmp
@@ -3303,28 +2311,13 @@ private fun renderSlideToBitmap(lines: List<String>, slideNumber: Int, targetDim
     val height = (targetDimension * 9f / 16f).toInt().coerceAtLeast(540)
     val scaleFactor = targetDimension / 1600f
     val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-    val canvas = Canvas(bmp)
-    canvas.drawColor(Color.WHITE)
-
-    val headerPaint = Paint().apply {
-        color = Color.DKGRAY
-        textSize = 28f * scaleFactor
-        isAntiAlias = true
-    }
-    val textPaint = Paint().apply {
-        color = Color.BLACK
-        textSize = 38f * scaleFactor
-        isAntiAlias = true
-    }
-
+    val canvas = Canvas(bmp).apply { drawColor(Color.WHITE) }
+    val headerPaint = Paint().apply { color = Color.DKGRAY; textSize = 28f * scaleFactor; isAntiAlias = true }
+    val textPaint = Paint().apply { color = Color.BLACK; textSize = 38f * scaleFactor; isAntiAlias = true }
     val margin = 48f * scaleFactor
     canvas.drawText("Slide $slideNumber", margin, 56f * scaleFactor, headerPaint)
-
     var y = 120f * scaleFactor
-    val maxWidth = width - (margin * 2f)
-    val lineStep = 52f * scaleFactor
-    val paraStep = 14f * scaleFactor
-
+    val maxWidth = width - margin * 2f
     for (line in lines) {
         if (y > height - margin) break
         var start = 0
@@ -3332,64 +2325,37 @@ private fun renderSlideToBitmap(lines: List<String>, slideNumber: Int, targetDim
             val count = textPaint.breakText(line, start, line.length, true, maxWidth, null)
             if (count <= 0) break
             canvas.drawText(line, start, start + count, margin, y, textPaint)
-            y += lineStep
-            start += count
+            y += 52f * scaleFactor; start += count
         }
-        y += paraStep
+        y += 14f * scaleFactor
     }
-
     return bmp
 }
 
 private fun expandRectScaled(rect: Rect, boundsWidth: Int, boundsHeight: Int, scaleFactor: Float): Rect {
-    val cx = rect.exactCenterX()
-    val cy = rect.exactCenterY()
-    val halfW = (rect.width() * scaleFactor) * 0.5f
-    val halfH = (rect.height() * scaleFactor) * 0.5f
-
-    val left = (cx - halfW).toInt().coerceIn(0, boundsWidth)
-    val top = (cy - halfH).toInt().coerceIn(0, boundsHeight)
-    val right = (cx + halfW).toInt().coerceIn(0, boundsWidth)
-    val bottom = (cy + halfH).toInt().coerceIn(0, boundsHeight)
-    return Rect(left, top, right, bottom)
+    val cx = rect.exactCenterX(); val cy = rect.exactCenterY()
+    val halfW = rect.width() * scaleFactor * 0.5f; val halfH = rect.height() * scaleFactor * 0.5f
+    return Rect((cx - halfW).toInt().coerceIn(0, boundsWidth), (cy - halfH).toInt().coerceIn(0, boundsHeight), (cx + halfW).toInt().coerceIn(0, boundsWidth), (cy + halfH).toInt().coerceIn(0, boundsHeight))
 }
 
-private fun isEnglishAlphabet(ch: Char?): Boolean {
-    if (ch == null) return false
-    return (ch in 'a'..'z') || (ch in 'A'..'Z')
-}
+private fun isEnglishAlphabet(ch: Char?): Boolean = ch != null && (ch in 'a'..'z' || ch in 'A'..'Z')
 
 private fun buildLineCharEntries(line: Text.Line): List<CharEntry> {
     val entries = mutableListOf<CharEntry>()
     val elements = line.elements
-
     for (elemIdx in elements.indices) {
         val element = elements[elemIdx]
         val rawText = element.text
         if (rawText.isEmpty()) continue
-
         val symbols = element.symbols
         val elemBox = element.boundingBox
-
-        if (symbols.size == rawText.length) {
-            for (i in rawText.indices) {
-                val c = rawText[i]
-                val symBox = symbols[i].boundingBox ?: estimateCharBox(elemBox, i, rawText.length)
-                entries.add(CharEntry(ch = c, lowerCh = c.lowercaseChar(), box = symBox))
-            }
-        } else {
-            for (i in rawText.indices) {
-                val c = rawText[i]
-                val estBox = estimateCharBox(elemBox, i, rawText.length)
-                entries.add(CharEntry(ch = c, lowerCh = c.lowercaseChar(), box = estBox))
-            }
+        for (i in rawText.indices) {
+            val c = rawText[i]
+            val box = if (symbols.size == rawText.length) symbols[i].boundingBox ?: estimateCharBox(elemBox, i, rawText.length) else estimateCharBox(elemBox, i, rawText.length)
+            entries.add(CharEntry(c, c.lowercaseChar(), box))
         }
-
-        if (elemIdx < elements.lastIndex) {
-            entries.add(CharEntry(ch = ' ', lowerCh = ' ', box = null))
-        }
+        if (elemIdx < elements.lastIndex) entries.add(CharEntry(' ', ' ', null))
     }
-
     return entries
 }
 
@@ -3397,164 +2363,78 @@ private fun estimateCharBox(elemBox: Rect?, index: Int, totalLength: Int): Rect?
     if (elemBox == null || totalLength <= 0) return null
     val charWidth = elemBox.width().toFloat() / totalLength.toFloat()
     val left = (elemBox.left + index * charWidth).toInt()
-    val right = (elemBox.left + (index + 1) * charWidth).toInt().coerceAtLeast(left + 1)
-    return Rect(left, elemBox.top, right, elemBox.bottom)
+    return Rect(left, elemBox.top, (elemBox.left + (index + 1) * charWidth).toInt().coerceAtLeast(left + 1), elemBox.bottom)
 }
 
 private fun expandSpanToAlphabetWord(entries: List<CharEntry>, span: IntRange): IntRange {
     var start = span.first
-    while (start > 0 && (isEnglishAlphabet(entries[start - 1].ch) || entries[start - 1].ch.isWhitespace())) {
-        start--
-    }
-    while (start <= span.last && entries[start].ch.isWhitespace()) {
-        start++
-    }
+    while (start > 0 && (isEnglishAlphabet(entries[start - 1].ch) || entries[start - 1].ch.isWhitespace())) start--
+    while (start <= span.last && entries[start].ch.isWhitespace()) start++
     var end = span.last
-    while (end < entries.lastIndex && (isEnglishAlphabet(entries[end + 1].ch) || entries[end + 1].ch.isWhitespace())) {
-        end++
-    }
-    while (end >= start && entries[end].ch.isWhitespace()) {
-        end--
-    }
+    while (end < entries.lastIndex && (isEnglishAlphabet(entries[end + 1].ch) || entries[end + 1].ch.isWhitespace())) end++
+    while (end >= start && entries[end].ch.isWhitespace()) end--
     return start..end
 }
 
 private fun findMatchedSpansInEntries(entries: List<CharEntry>, filter: FilterConfig): List<IntRange> {
     val query = filter.letters.trim().lowercase()
     if (entries.isEmpty() || query.isEmpty()) return emptyList()
-
     val wordTokens = mutableListOf<List<IndexedChar>>()
-    val currentToken = mutableListOf<IndexedChar>()
-
+    val current = mutableListOf<IndexedChar>()
     for (i in entries.indices) {
-        val ch = entries[i].ch
-        if (ch.isWhitespace()) {
-            if (currentToken.isNotEmpty()) {
-                wordTokens.add(currentToken.toList())
-                currentToken.clear()
-            }
-        } else {
-            currentToken.add(IndexedChar(entryIndex = i, lowerCh = entries[i].lowerCh))
-        }
+        if (entries[i].ch.isWhitespace()) { if (current.isNotEmpty()) { wordTokens.add(current.toList()); current.clear() } }
+        else current.add(IndexedChar(i, entries[i].lowerCh))
     }
-    if (currentToken.isNotEmpty()) {
-        wordTokens.add(currentToken.toList())
-    }
-
+    if (current.isNotEmpty()) wordTokens.add(current.toList())
     val spans = mutableListOf<IntRange>()
-
-    fun addSpan(startEntryIdx: Int, endEntryIdx: Int) {
-        val span = startEntryIdx..endEntryIdx
-        if (spans.none { it == span }) {
-            spans.add(span)
-        }
-    }
-
+    fun addSpan(s: Int, e: Int) { val r = s..e; if (spans.none { it == r }) spans.add(r) }
     for (token in wordTokens) {
         if (token.size < query.length) continue
-        val wordText = buildString(token.size) {
-            for (c in token) append(c.lowerCh)
-        }
-
+        val wordText = buildString(token.size) { for (c in token) append(c.lowerCh) }
         if (filter.contains) {
-            var searchFrom = 0
-            while (searchFrom <= wordText.length - query.length) {
-                val idx = wordText.indexOf(query, searchFrom)
-                if (idx == -1) break
-                addSpan(token[idx].entryIndex, token[idx + query.length - 1].entryIndex)
-                searchFrom = idx + 1
-            }
+            var from = 0
+            while (from <= wordText.length - query.length) { val idx = wordText.indexOf(query, from); if (idx == -1) break; addSpan(token[idx].entryIndex, token[idx + query.length - 1].entryIndex); from = idx + 1 }
             continue
         }
-
         if (filter.startsWith) {
-            var searchFrom = 0
-            while (searchFrom <= wordText.length - query.length) {
-                val idx = wordText.indexOf(query, searchFrom)
-                if (idx == -1) break
-                val prevChar = if (idx > 0) wordText[idx - 1] else null
-                if (!isEnglishAlphabet(prevChar)) {
-                    addSpan(token[idx].entryIndex, token[idx + query.length - 1].entryIndex)
-                }
-                searchFrom = idx + 1
+            var from = 0
+            while (from <= wordText.length - query.length) {
+                val idx = wordText.indexOf(query, from); if (idx == -1) break
+                if (!isEnglishAlphabet(if (idx > 0) wordText[idx - 1] else null)) addSpan(token[idx].entryIndex, token[idx + query.length - 1].entryIndex)
+                from = idx + 1
             }
         }
-
         if (filter.endsWith) {
-            val lastChar = query.last()
-            var searchFrom = 0
-            while (searchFrom <= wordText.length - query.length) {
-                val idx = wordText.indexOf(query, searchFrom)
-                if (idx == -1) break
-                var runEnd = idx + query.length
-                while (runEnd < wordText.length && wordText[runEnd] == lastChar) {
-                    runEnd++
-                }
-                val nextChar = wordText.getOrNull(runEnd)
-                if (!isEnglishAlphabet(nextChar)) {
-                    addSpan(token[idx].entryIndex, token[runEnd - 1].entryIndex)
-                }
-                searchFrom = idx + 1
+            val lastChar = query.last(); var from = 0
+            while (from <= wordText.length - query.length) {
+                val idx = wordText.indexOf(query, from); if (idx == -1) break
+                var endIdx = idx + query.length
+                while (endIdx < wordText.length && wordText[endIdx] == lastChar) endIdx++
+                if (!isEnglishAlphabet(wordText.getOrNull(endIdx))) addSpan(token[idx].entryIndex, token[endIdx - 1].entryIndex)
+                from = idx + 1
             }
         }
     }
-
     return spans
 }
 
 private fun rotateBitmapForScan(source: Bitmap, angleDegrees: Float): Pair<Bitmap, Matrix> {
-    val srcW = source.width
-    val srcH = source.height
-    val forwardMatrix = Matrix().apply {
-        postRotate(angleDegrees, srcW / 2f, srcH / 2f)
-    }
-    val mappedBounds = RectF(0f, 0f, srcW.toFloat(), srcH.toFloat())
-    forwardMatrix.mapRect(mappedBounds)
-    forwardMatrix.postTranslate(-mappedBounds.left, -mappedBounds.top)
-
-    val outW = mappedBounds.width().roundToInt().coerceAtLeast(1)
-    val outH = mappedBounds.height().roundToInt().coerceAtLeast(1)
-    val rotated = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
-    val canvas = Canvas(rotated)
-    canvas.drawColor(Color.WHITE)
-    canvas.drawBitmap(source, forwardMatrix, null)
-
-    val inverseMatrix = Matrix()
-    forwardMatrix.invert(inverseMatrix)
-    return Pair(rotated, inverseMatrix)
+    val forward = Matrix().apply { postRotate(angleDegrees, source.width / 2f, source.height / 2f) }
+    val bounds = RectF(0f, 0f, source.width.toFloat(), source.height.toFloat()).also { forward.mapRect(it) }
+    forward.postTranslate(-bounds.left, -bounds.top)
+    val rotated = Bitmap.createBitmap(bounds.width().roundToInt().coerceAtLeast(1), bounds.height().roundToInt().coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+    Canvas(rotated).apply { drawColor(Color.WHITE); drawBitmap(source, forward, null) }
+    val inverse = Matrix().also { forward.invert(it) }
+    return rotated to inverse
 }
 
 private fun mapRectToSourceSpace(rect: Rect, inverseMatrix: Matrix, sourceWidth: Int, sourceHeight: Int): Rect {
-    val corners = floatArrayOf(
-        rect.left.toFloat(), rect.top.toFloat(),
-        rect.right.toFloat(), rect.top.toFloat(),
-        rect.right.toFloat(), rect.bottom.toFloat(),
-        rect.left.toFloat(), rect.bottom.toFloat()
-    )
-    inverseMatrix.mapPoints(corners)
-
-    var minX = Float.POSITIVE_INFINITY
-    var minY = Float.POSITIVE_INFINITY
-    var maxX = Float.NEGATIVE_INFINITY
-    var maxY = Float.NEGATIVE_INFINITY
-
+    val pts = floatArrayOf(rect.left.toFloat(), rect.top.toFloat(), rect.right.toFloat(), rect.top.toFloat(), rect.right.toFloat(), rect.bottom.toFloat(), rect.left.toFloat(), rect.bottom.toFloat())
+    inverseMatrix.mapPoints(pts)
+    var minX = Float.POSITIVE_INFINITY; var minY = Float.POSITIVE_INFINITY; var maxX = Float.NEGATIVE_INFINITY; var maxY = Float.NEGATIVE_INFINITY
     var i = 0
-    while (i < corners.size) {
-        val x = corners[i]
-        val y = corners[i + 1]
-        if (x < minX) minX = x
-        if (y < minY) minY = y
-        if (x > maxX) maxX = x
-        if (y > maxY) maxY = y
-        i += 2
-    }
-
-    return Rect(
-        minX.toInt().coerceIn(0, sourceWidth),
-        minY.toInt().coerceIn(0, sourceHeight),
-        maxX.toInt().coerceIn(0, sourceWidth),
-        maxY.toInt().coerceIn(0, sourceHeight)
-    )
+    while (i < pts.size) { minX = minOf(minX, pts[i]); minY = minOf(minY, pts[i + 1]); maxX = maxOf(maxX, pts[i]); maxY = maxOf(maxY, pts[i + 1]); i += 2 }
+    return Rect(minX.toInt().coerceIn(0, sourceWidth), minY.toInt().coerceIn(0, sourceHeight), maxX.toInt().coerceIn(0, sourceWidth), maxY.toInt().coerceIn(0, sourceHeight))
 }
 
 private fun entrySpanToRect(
@@ -3563,21 +2443,17 @@ private fun entrySpanToRect(
     inverseMatrix: Matrix,
     sourceWidth: Int,
     sourceHeight: Int,
-    scaleFactor: Float
+    scaleFactor: Float,
+    isEndsWith: Boolean = false
 ): Rect? {
     var merged: Rect? = null
-    for (idx in span) {
-        if (idx in entries.indices) {
-            entries[idx].box?.let { charBox ->
-                merged = if (merged == null) Rect(charBox) else {
-                    merged!!.union(charBox)
-                    merged
-                }
-            }
-        }
-    }
+    for (idx in span) if (idx in entries.indices) entries[idx].box?.let { merged = merged?.apply { union(it) } ?: Rect(it) }
     val mapped = merged?.let { mapRectToSourceSpace(it, inverseMatrix, sourceWidth, sourceHeight) } ?: return null
-    return expandRectScaled(mapped, sourceWidth, sourceHeight, scaleFactor)
+    val expanded = expandRectScaled(mapped, sourceWidth, sourceHeight, scaleFactor)
+    val rightPadRatio = if (isEndsWith) 0.85f else 0.45f
+    val extraRightPad = maxOf(6, (expanded.height() * rightPadRatio).toInt())
+    expanded.right = (expanded.right + extraRightPad).coerceAtMost(sourceWidth)
+    return expanded
 }
 
 private fun collectMatchesForAngle(
@@ -3591,55 +2467,30 @@ private fun collectMatchesForAngle(
 ): Pair<List<ColoredRect>, RedactionBreakdown> {
     val visionText = Tasks.await(recognizer.process(InputImage.fromBitmap(angleBitmap, 0)))
     val rects = mutableListOf<ColoredRect>()
-    var startsCount = 0
-    var endsCount = 0
-    var containsCount = 0
-
-    for (block in visionText.textBlocks) {
-        for (line in block.lines) {
-            val entries = buildLineCharEntries(line)
-            if (entries.isEmpty()) continue
-
-            for (filter in filters) {
-                val matchedSpans = findMatchedSpansInEntries(entries, filter)
-                if (matchedSpans.isEmpty()) continue
-
-                val colorInt = colorNameToAndroidColor(filter.colorName)
-                val targetSpans = if (filter.mode == MODE_SAL) {
-                    matchedSpans.map { expandSpanToAlphabetWord(entries, it) }.distinct()
-                } else {
-                    matchedSpans
-                }
-
-                for (span in targetSpans) {
-                    entrySpanToRect(
-                        entries = entries,
-                        span = span,
-                        inverseMatrix = inverseMatrix,
-                        sourceWidth = sourceWidth,
-                        sourceHeight = sourceHeight,
-                        scaleFactor = boundingBoxScale
-                    )?.let { rect ->
-                        rects.add(ColoredRect(rect = rect, colorInt = colorInt))
-                        when {
-                            filter.contains -> containsCount++
-                            filter.startsWith -> startsCount++
-                            filter.endsWith -> endsCount++
-                        }
-                    }
-                }
+    var starts = 0; var ends = 0; var contains = 0
+    for (block in visionText.textBlocks) for (line in block.lines) {
+        val entries = buildLineCharEntries(line)
+        if (entries.isEmpty()) continue
+        for (filter in filters) {
+            val matched = findMatchedSpansInEntries(entries, filter)
+            if (matched.isEmpty()) continue
+            val colorInt = colorNameToAndroidColor(filter.colorName)
+            val targets = if (filter.mode == MODE_SAL) matched.map { expandSpanToAlphabetWord(entries, it) }.distinct() else matched
+            for (span in targets) entrySpanToRect(
+                entries = entries,
+                span = span,
+                inverseMatrix = inverseMatrix,
+                sourceWidth = sourceWidth,
+                sourceHeight = sourceHeight,
+                scaleFactor = boundingBoxScale,
+                isEndsWith = filter.endsWith
+            )?.let { rect ->
+                rects.add(ColoredRect(rect, colorInt))
+                when { filter.contains -> contains++; filter.startsWith -> starts++; filter.endsWith -> ends++ }
             }
         }
     }
-
-    return Pair(
-        rects,
-        RedactionBreakdown(
-            startsWithCount = startsCount,
-            endsWithCount = endsCount,
-            containsCount = containsCount
-        )
-    )
+    return rects to RedactionBreakdown(starts, ends, contains)
 }
 
 fun redactBitmapWithBreakdown(
@@ -3653,105 +2504,51 @@ fun redactBitmapWithBreakdown(
 ): Pair<Bitmap, RedactionBreakdown> {
     val resultBitmap = source.copy(Bitmap.Config.ARGB_8888, true)
     val canvas = Canvas(resultBitmap)
-    val paint = Paint().apply {
-        style = Paint.Style.FILL
-        isAntiAlias = false
-    }
-
-    val anglesToScan = if (scanAnglesEnabled) {
-        scanAngles.map { it.toFloat() }.ifEmpty { listOf(0f) }
-    } else {
-        listOf(0f)
-    }
+    val paint = Paint().apply { style = Paint.Style.FILL; isAntiAlias = false }
+    val anglesToScan = if (scanAnglesEnabled) scanAngles.map { it.toFloat() }.ifEmpty { listOf(0f) } else listOf(0f)
     val allRects = mutableListOf<ColoredRect>()
-    var totalStarts = 0
-    var totalEnds = 0
-    var totalContains = 0
-
-    var enhancedSource: Bitmap? = null
+    var totalStarts = 0; var totalEnds = 0; var totalContains = 0
+    var enhanced: Bitmap? = null
+    var dimBoosted: Bitmap? = null
     try {
-        enhancedSource = createOcrEnhancedBitmap(source)
+        enhanced = createOcrEnhancedBitmap(source)
+        dimBoosted = createDimmedWhiteOnBlackBoostBitmap(source)
         for (angle in anglesToScan) {
             if (angle == 0f) {
-                val identity = Matrix()
-                val (rects, breakdown) = collectMatchesForAngle(
-                    recognizer = recognizer,
-                    angleBitmap = enhancedSource,
-                    inverseMatrix = identity,
-                    sourceWidth = resultBitmap.width,
-                    sourceHeight = resultBitmap.height,
-                    filters = filters,
-                    boundingBoxScale = boundingBoxScale
-                )
-                allRects.addAll(rects)
-                totalStarts += breakdown.startsWithCount
-                totalEnds += breakdown.endsWithCount
-                totalContains += breakdown.containsCount
+                val (rects, b) = collectMatchesForAngle(recognizer, enhanced, Matrix(), resultBitmap.width, resultBitmap.height, filters, boundingBoxScale)
+                allRects.addAll(rects); totalStarts += b.startsWithCount; totalEnds += b.endsWithCount; totalContains += b.containsCount
+
+                val (dimRects, dimB) = collectMatchesForAngle(recognizer, dimBoosted, Matrix(), resultBitmap.width, resultBitmap.height, filters, boundingBoxScale)
+                allRects.addAll(dimRects); totalStarts += dimB.startsWithCount; totalEnds += dimB.endsWithCount; totalContains += dimB.containsCount
             } else {
-                var rotatedBmp: Bitmap? = null
+                var rot: Bitmap? = null
                 try {
-                    val (rot, invMatrix) = rotateBitmapForScan(enhancedSource, angle)
-                    rotatedBmp = rot
-                    val (rects, breakdown) = collectMatchesForAngle(
-                        recognizer = recognizer,
-                        angleBitmap = rotatedBmp,
-                        inverseMatrix = invMatrix,
-                        sourceWidth = resultBitmap.width,
-                        sourceHeight = resultBitmap.height,
-                        filters = filters,
-                        boundingBoxScale = boundingBoxScale
-                    )
-                    allRects.addAll(rects)
-                    totalStarts += breakdown.startsWithCount
-                    totalEnds += breakdown.endsWithCount
-                    totalContains += breakdown.containsCount
-                } finally {
-                    rotatedBmp?.let {
-                        if (!it.isRecycled) it.recycle()
-                    }
-                }
+                    val (rotated, inv) = rotateBitmapForScan(enhanced, angle); rot = rotated
+                    val (rects, b) = collectMatchesForAngle(recognizer, rot, inv, resultBitmap.width, resultBitmap.height, filters, boundingBoxScale)
+                    allRects.addAll(rects); totalStarts += b.startsWithCount; totalEnds += b.endsWithCount; totalContains += b.containsCount
+                } finally { rot?.let { if (!it.isRecycled) it.recycle() } }
             }
         }
     } finally {
-        if (enhancedSource != null && !enhancedSource.isRecycled) {
-            enhancedSource.recycle()
-        }
+        enhanced?.let { if (!it.isRecycled) it.recycle() }
+        dimBoosted?.let { if (!it.isRecycled) it.recycle() }
     }
-
-    for (item in allRects) {
-        paint.color = item.colorInt
-        canvas.drawRect(item.rect, paint)
-    }
-
-    return Pair(
-        resultBitmap,
-        RedactionBreakdown(
-            startsWithCount = totalStarts,
-            endsWithCount = totalEnds,
-            containsCount = totalContains
-        )
-    )
+    for (item in allRects) { paint.color = item.colorInt; canvas.drawRect(item.rect, paint) }
+    return resultBitmap to RedactionBreakdown(totalStarts, totalEnds, totalContains)
 }
 
 private fun loadSafeScaledBitmap(context: Context, uri: Uri, maxDimension: Int): Bitmap {
     val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        val source = ImageDecoder.createSource(context.contentResolver, uri)
-        ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-            decoder.isMutableRequired = true
-            val width = info.size.width
-            val height = info.size.height
-            if (width > maxDimension || height > maxDimension) {
-                val scale = maxDimension.toFloat() / maxOf(width.toFloat(), height.toFloat())
-                decoder.setTargetSize(
-                    (width * scale).toInt().coerceAtLeast(1),
-                    (height * scale).toInt().coerceAtLeast(1)
-                )
+        ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, uri)) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE; decoder.isMutableRequired = true
+            val w = info.size.width; val h = info.size.height
+            if (w > maxDimension || h > maxDimension) {
+                val s = maxDimension.toFloat() / maxOf(w.toFloat(), h.toFloat())
+                decoder.setTargetSize((w * s).toInt().coerceAtLeast(1), (h * s).toInt().coerceAtLeast(1))
             }
         }
     } else {
-        @Suppress("DEPRECATION")
-        MediaStore.Images.Media.getBitmap(context.contentResolver, uri)
+        @Suppress("DEPRECATION") MediaStore.Images.Media.getBitmap(context.contentResolver, uri)
     }
     return raw.copy(Bitmap.Config.ARGB_8888, true)
 }
@@ -3760,15 +2557,8 @@ fun saveImageToPictures(context: Context, filename: String, writeAction: (Output
     val values = ContentValues().apply {
         put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
         put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/TextRedactor")
-        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/TextRedactor")
     }
-
-    val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-        ?: throw Exception("Failed to save image to Gallery")
-
-    context.contentResolver.openOutputStream(uri)?.use { stream ->
-        writeAction(stream)
-    }
+    val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("Failed to save image to Gallery")
+    context.contentResolver.openOutputStream(uri)?.use(writeAction)
 }
