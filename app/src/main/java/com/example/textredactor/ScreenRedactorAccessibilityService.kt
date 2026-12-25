@@ -137,6 +137,7 @@ class ScreenRedactorAccessibilityService : AccessibilityService() {
                     try {
                         val saved = loadSavedPrefs(applicationContext)
                         val activeFilters = buildActiveFilters(saved)
+                        val activeSensitiveWords = getActiveSensitiveWords(saved)
                         if (activeFilters.isEmpty()) {
                             showToast("Set at least one filter before using screen redactor")
                             return
@@ -156,7 +157,8 @@ class ScreenRedactorAccessibilityService : AccessibilityService() {
                             scanFiveAngles = saved.scanFiveAngles,
                             scanAnglesEnabled = saved.scanFiveAngles,
                             scanAngles = saved.scanAngles,
-                            sensitiveWords = saved.sensitiveWords
+                            sensitiveWords = activeSensitiveWords,
+                            doublePassEnabled = saved.doublePassEnabled
                         )
                         redactedBitmap = resultBmp
 
