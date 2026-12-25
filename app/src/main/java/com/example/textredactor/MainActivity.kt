@@ -109,6 +109,7 @@ import org.xmlpull.v1.XmlPullParserFactory
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.OutputStream
+import java.util.UUID
 import java.util.zip.ZipInputStream
 import kotlin.math.PI
 import kotlin.math.abs
@@ -147,6 +148,8 @@ private const val KEY_SCAN_ANGLES_LIST = "scan_angles_list"
 private const val KEY_DONT_SAVE_IF_NO_REDACTION = "dont_save_if_no_redaction"
 private const val KEY_EXTRACT_TEXT_INFO = "extract_text_info_on_redacted"
 private const val KEY_SENSITIVE_WORDS_LIST = "sensitive_words_list"
+private const val KEY_SENSITIVE_WORD_GROUPS_JSON = "sensitive_word_groups_json"
+private const val KEY_DOUBLE_PASS_SCAN = "double_pass_scan"
 private const val KEY_BOUNDING_BOX_SCALE = "bounding_box_scale"
 private const val KEY_SCREENSHOT_REDUCTION_PERCENT = "screenshot_reduction_percent"
 private const val KEY_ACCESSIBILITY_TRIGGER_MODE = "accessibility_trigger_mode"
@@ -167,6 +170,13 @@ private val DEFAULT_SCAN_ANGLES = listOf(0, 45, 90, 315, 270)
 private data class StagedCameraShot(
     val file: File,
     val uri: Uri
+)
+
+data class SensitiveWordGroup(
+    val id: String,
+    val name: String,
+    val checked: Boolean = false,
+    val words: List<String> = emptyList()
 )
 
 data class RedactionBreakdown(
@@ -259,12 +269,29 @@ data class SavedSettings(
     val dontSaveIfNoRedaction: Boolean = false,
     val extractTextInfoOnRedacted: Boolean = false,
     val sensitiveWords: List<String> = emptyList(),
+    val sensitiveWordGroups: List<SensitiveWordGroup> = emptyList(),
+    val doublePassEnabled: Boolean = false,
     val boundingBoxScale: Float = 2f,
     val screenshotReductionPercent: Int = 0,
     val accessibilityTriggerMode: String = ACCESSIBILITY_TRIGGER_DOUBLE_TAP,
     val separateThreeRoleCount: Boolean = false,
     val historyFileNames: List<String> = emptyList()
 )
+
+fun getActiveSensitiveWords(saved: SavedSettings): List<String> {
+    val grouped = saved.sensitiveWordGroups
+        .filter { it.checked }
+        .flatMap { it.words }
+        .map { it.trim().lowercase() }
+        .filter { it.isNotEmpty() }
+        .distinct()
+        .take(MAX_SENSITIVE_WORDS)
+    return if (grouped.isNotEmpty() || saved.sensitiveWordGroups.isNotEmpty()) {
+        grouped
+    } else {
+        saved.sensitiveWords
+    }
+}
 
 fun shouldExtractTextInfoOnRedacted(context: Context): Boolean {
     return loadSavedPrefs(context).extractTextInfoOnRedacted
@@ -349,6 +376,46 @@ private fun decodeSensitiveWords(raw: String?): List<String> {
         .take(MAX_SENSITIVE_WORDS)
 }
 
+private fun encodeWordGroups(groups: List<SensitiveWordGroup>): String {
+    val arr = JSONArray()
+    for (g in groups) {
+        arr.put(JSONObject().apply {
+            put("id", g.id)
+            put("name", g.name)
+            put("checked", g.checked)
+            put("words", JSONArray(g.words.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()))
+        })
+    }
+    return arr.toString()
+}
+
+private fun decodeWordGroups(raw: String?): List<SensitiveWordGroup>? {
+    if (raw.isNullOrBlank()) return null
+    return runCatching {
+        val arr = JSONArray(raw)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id").ifBlank { UUID.randomUUID().toString() }
+                val name = obj.optString("name").trim().ifBlank { "Group ${i + 1}" }
+                val checked = obj.optBoolean("checked", false)
+                val wordsArr = obj.optJSONArray("words")
+                val words = if (wordsArr != null) {
+                    buildList {
+                        for (j in 0 until wordsArr.length()) {
+                            val w = wordsArr.optString(j, "").trim().lowercase()
+                            if (w.isNotEmpty()) add(w)
+                        }
+                    }.distinct()
+                } else {
+                    emptyList()
+                }
+                add(SensitiveWordGroup(id = id, name = name, checked = checked, words = words))
+            }
+        }
+    }.getOrNull()
+}
+
 private fun encodeHistory(names: List<String>): String {
     return names.take(MAX_HISTORY_ITEMS).joinToString("\n") { it.replace("\n", " ") }
 }
@@ -400,7 +467,14 @@ fun loadSavedPrefs(context: Context): SavedSettings {
     val scanAngles = decodeAngles(prefs.getString(KEY_SCAN_ANGLES_LIST, null))
     val dontSaveIfNoRedaction = prefs.getBoolean(KEY_DONT_SAVE_IF_NO_REDACTION, false)
     val extractTextInfo = prefs.getBoolean(KEY_EXTRACT_TEXT_INFO, false)
-    val sensitiveWords = decodeSensitiveWords(prefs.getString(KEY_SENSITIVE_WORDS_LIST, ""))
+    val legacyWords = decodeSensitiveWords(prefs.getString(KEY_SENSITIVE_WORDS_LIST, ""))
+    val decodedGroups = decodeWordGroups(prefs.getString(KEY_SENSITIVE_WORD_GROUPS_JSON, null))
+    val groups = decodedGroups ?: if (legacyWords.isNotEmpty()) {
+        listOf(SensitiveWordGroup(id = UUID.randomUUID().toString(), name = "Default", checked = true, words = legacyWords))
+    } else {
+        emptyList()
+    }
+    val doublePassEnabled = prefs.getBoolean(KEY_DOUBLE_PASS_SCAN, false)
 
     val rawScale = prefs.getFloat(KEY_BOUNDING_BOX_SCALE, 2f)
     val validScale = BOUNDING_BOX_SCALE_STEPS.minByOrNull { abs(it - rawScale) } ?: 2f
@@ -432,7 +506,9 @@ fun loadSavedPrefs(context: Context): SavedSettings {
         scanAngles = scanAngles,
         dontSaveIfNoRedaction = dontSaveIfNoRedaction,
         extractTextInfoOnRedacted = extractTextInfo,
-        sensitiveWords = sensitiveWords,
+        sensitiveWords = legacyWords,
+        sensitiveWordGroups = groups,
+        doublePassEnabled = doublePassEnabled,
         boundingBoxScale = validScale,
         screenshotReductionPercent = validReduction,
         accessibilityTriggerMode = validTrigger,
@@ -452,13 +528,20 @@ private fun savePrefs(
     scanAngles: List<Int>,
     dontSaveIfNoRedaction: Boolean,
     extractTextInfoOnRedacted: Boolean,
-    sensitiveWords: List<String>,
+    sensitiveWordGroups: List<SensitiveWordGroup>,
+    doublePassEnabled: Boolean,
     boundingBoxScale: Float,
     screenshotReductionPercent: Int,
     accessibilityTriggerMode: String,
     separateThreeRoleCount: Boolean,
     historyFileNames: List<String>
 ) {
+    val flattened = sensitiveWordGroups
+        .filter { it.checked }
+        .flatMap { it.words }
+        .distinct()
+        .take(MAX_SENSITIVE_WORDS)
+
     context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         .edit()
         .putString(KEY_LETTERS_1, f1.letters)
@@ -480,7 +563,9 @@ private fun savePrefs(
         .putString(KEY_SCAN_ANGLES_LIST, encodeAngles(scanAngles))
         .putBoolean(KEY_DONT_SAVE_IF_NO_REDACTION, dontSaveIfNoRedaction)
         .putBoolean(KEY_EXTRACT_TEXT_INFO, extractTextInfoOnRedacted)
-        .putString(KEY_SENSITIVE_WORDS_LIST, encodeSensitiveWords(sensitiveWords))
+        .putString(KEY_SENSITIVE_WORD_GROUPS_JSON, encodeWordGroups(sensitiveWordGroups))
+        .putString(KEY_SENSITIVE_WORDS_LIST, encodeSensitiveWords(flattened))
+        .putBoolean(KEY_DOUBLE_PASS_SCAN, doublePassEnabled)
         .putFloat(KEY_BOUNDING_BOX_SCALE, boundingBoxScale)
         .putInt(KEY_SCREENSHOT_REDUCTION_PERCENT, screenshotReductionPercent)
         .putString(KEY_ACCESSIBILITY_TRIGGER_MODE, accessibilityTriggerMode)
@@ -499,7 +584,7 @@ private fun exportSettingsToJson(settings: SavedSettings): String {
         put("colorName", f.colorName)
     }
     return JSONObject().apply {
-        put("version", 3)
+        put("version", 4)
         put("f1", filterToJson(settings.f1))
         put("f2", filterToJson(settings.f2))
         put("maxDimension", settings.maxDimension)
@@ -509,7 +594,8 @@ private fun exportSettingsToJson(settings: SavedSettings): String {
         put("scanAngles", JSONArray(settings.scanAngles))
         put("dontSaveIfNoRedaction", settings.dontSaveIfNoRedaction)
         put("extractTextInfoOnRedacted", settings.extractTextInfoOnRedacted)
-        put("sensitiveWords", JSONArray(settings.sensitiveWords))
+        put("sensitiveWordGroups", JSONArray(encodeWordGroups(settings.sensitiveWordGroups)))
+        put("doublePassEnabled", settings.doublePassEnabled)
         put("boundingBoxScale", settings.boundingBoxScale.toDouble())
         put("screenshotReductionPercent", settings.screenshotReductionPercent)
         put("accessibilityTriggerMode", settings.accessibilityTriggerMode)
@@ -547,14 +633,21 @@ private fun importSettingsFromJson(jsonText: String, fallback: SavedSettings): S
         fallback.scanAngles
     }
 
-    val parsedSensitiveWords = root.optJSONArray("sensitiveWords")?.let { arr ->
-        buildList {
-            for (i in 0 until arr.length()) {
-                val w = arr.optString(i, "").trim().lowercase()
-                if (w.isNotEmpty()) add(w)
+    val parsedGroups = decodeWordGroups(root.optString("sensitiveWordGroups", ""))
+        ?: root.optJSONArray("sensitiveWords")?.let { arr ->
+            val words = buildList {
+                for (i in 0 until arr.length()) {
+                    val w = arr.optString(i, "").trim().lowercase()
+                    if (w.isNotEmpty()) add(w)
+                }
+            }.distinct().take(MAX_SENSITIVE_WORDS)
+            if (words.isNotEmpty()) {
+                listOf(SensitiveWordGroup(id = UUID.randomUUID().toString(), name = "Imported", checked = true, words = words))
+            } else {
+                emptyList()
             }
-        }.distinct().take(MAX_SENSITIVE_WORDS)
-    } ?: fallback.sensitiveWords
+        }
+        ?: fallback.sensitiveWordGroups
 
     val dim = root.optInt("maxDimension", fallback.maxDimension)
     val validDim = if (dim in DIMENSION_PRESETS) dim else fallback.maxDimension
@@ -588,11 +681,10 @@ private fun importSettingsFromJson(jsonText: String, fallback: SavedSettings): S
         scanFiveAngles = root.optBoolean("scanFiveAngles", fallback.scanFiveAngles),
         scanAngles = parsedAngles,
         dontSaveIfNoRedaction = root.optBoolean("dontSaveIfNoRedaction", fallback.dontSaveIfNoRedaction),
-        extractTextInfoOnRedacted = root.optBoolean(
-            "extractTextInfoOnRedacted",
-            fallback.extractTextInfoOnRedacted
-        ),
-        sensitiveWords = parsedSensitiveWords,
+        extractTextInfoOnRedacted = root.optBoolean("extractTextInfoOnRedacted", fallback.extractTextInfoOnRedacted),
+        sensitiveWords = parsedGroups.filter { it.checked }.flatMap { it.words }.distinct().take(MAX_SENSITIVE_WORDS),
+        sensitiveWordGroups = parsedGroups,
+        doublePassEnabled = root.optBoolean("doublePassEnabled", fallback.doublePassEnabled),
         boundingBoxScale = validScale,
         screenshotReductionPercent = validReduction,
         accessibilityTriggerMode = validTrigger,
@@ -1017,14 +1109,160 @@ private fun TopRightCameraLogoButton(onClick: () -> Unit, enabled: Boolean) {
 
 @Composable
 private fun SensitiveWordsDialog(
-    words: List<String>,
-    onAddWord: (String) -> Unit,
-    onRemoveWord: (Int) -> Unit,
+    groups: List<SensitiveWordGroup>,
+    onAddGroup: (String) -> Unit,
+    onToggleGroupChecked: (String, Boolean) -> Unit,
+    onDeleteGroup: (String) -> Unit,
+    onAddWordToGroup: (String, String) -> Unit,
+    onRemoveWordFromGroup: (String, Int) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var showAddInput by remember { mutableStateOf(false) }
+    var selectedGroupId by remember { mutableStateOf<String?>(null) }
+    var showAddGroupDialog by remember { mutableStateOf(false) }
+    var groupNameInput by remember { mutableStateOf("") }
+    var groupError by remember { mutableStateOf<String?>(null) }
+
+    var showAddWordDialog by remember { mutableStateOf(false) }
     var wordInput by remember { mutableStateOf("") }
-    var errorText by remember { mutableStateOf<String?>(null) }
+    var wordError by remember { mutableStateOf<String?>(null) }
+
+    val selectedGroup = groups.firstOrNull { it.id == selectedGroupId }
+    val totalWordsCount = remember(groups) {
+        groups.flatMap { it.words }.distinct().size
+    }
+
+    if (selectedGroup != null) {
+        AlertDialog(
+            onDismissRequest = { selectedGroupId = null },
+            title = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = selectedGroup.name,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    TextButton(
+                        onClick = {
+                            wordInput = ""
+                            wordError = null
+                            showAddWordDialog = true
+                        }
+                    ) {
+                        Text("+", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (selectedGroup.words.isEmpty()) {
+                        Text(
+                            text = "No sensitive words in this group yet. Tap + to add a word.",
+                            fontSize = 13.sp,
+                            color = androidx.compose.ui.graphics.Color(0xFF9AA3B5)
+                        )
+                    } else {
+                        selectedGroup.words.forEachIndexed { idx, word ->
+                            Surface(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(8.dp),
+                                color = androidx.compose.ui.graphics.Color(0xFF1D222D),
+                                border = BorderStroke(1.dp, androidx.compose.ui.graphics.Color(0xFF3A4152))
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = word,
+                                        color = androidx.compose.ui.graphics.Color.White,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Text(
+                                        text = "✕",
+                                        color = androidx.compose.ui.graphics.Color(0xFFFF7A66),
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        modifier = Modifier
+                                            .clickable { onRemoveWordFromGroup(selectedGroup.id, idx) }
+                                            .padding(horizontal = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { selectedGroupId = null }) {
+                    Text("Back")
+                }
+            },
+            confirmButton = {
+                Button(onClick = onDismiss) {
+                    Text("Done")
+                }
+            }
+        )
+
+        if (showAddWordDialog) {
+            AlertDialog(
+                onDismissRequest = { showAddWordDialog = false },
+                title = { Text("Add Sensitive Word") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedTextField(
+                            value = wordInput,
+                            onValueChange = {
+                                wordInput = it
+                                wordError = null
+                            },
+                            singleLine = true,
+                            label = { Text("Exact word (e.g. become)") }
+                        )
+                        if (wordError != null) {
+                            Text(
+                                text = wordError!!,
+                                color = androidx.compose.ui.graphics.Color(0xFFFF7A66),
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(onClick = {
+                        val cleaned = wordInput.trim().lowercase()
+                        when {
+                            cleaned.isEmpty() -> wordError = "Enter a word"
+                            selectedGroup.words.contains(cleaned) -> wordError = "Already in this group"
+                            totalWordsCount >= MAX_SENSITIVE_WORDS -> wordError = "Max $MAX_SENSITIVE_WORDS words"
+                            else -> {
+                                onAddWordToGroup(selectedGroup.id, cleaned)
+                                showAddWordDialog = false
+                            }
+                        }
+                    }) { Text("Add") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showAddWordDialog = false }) { Text("Cancel") }
+                }
+            )
+        }
+        return
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1035,19 +1273,19 @@ private fun SensitiveWordsDialog(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Sensitive Words (${words.size}/$MAX_SENSITIVE_WORDS)",
+                    text = "Sensitive Word Groups",
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold
                 )
-                if (words.size < MAX_SENSITIVE_WORDS) {
+                if (groups.isNotEmpty()) {
                     TextButton(
                         onClick = {
-                            wordInput = ""
-                            errorText = null
-                            showAddInput = true
+                            groupNameInput = ""
+                            groupError = null
+                            showAddGroupDialog = true
                         }
                     ) {
-                        Text("+", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                        Text("+ Group", fontSize = 13.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -1060,16 +1298,28 @@ private fun SensitiveWordsDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                if (words.isEmpty()) {
+                if (groups.isEmpty()) {
                     Text(
-                        text = "No sensitive words added yet. Tap + to add a word.",
+                        text = "No groups yet. Create a group to organize sensitive words.",
                         fontSize = 13.sp,
                         color = androidx.compose.ui.graphics.Color(0xFF9AA3B5)
                     )
+                    Button(
+                        onClick = {
+                            groupNameInput = ""
+                            groupError = null
+                            showAddGroupDialog = true
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Add Group")
+                    }
                 } else {
-                    words.forEachIndexed { idx, word ->
+                    groups.forEach { group ->
                         Surface(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { selectedGroupId = group.id },
                             shape = RoundedCornerShape(8.dp),
                             color = androidx.compose.ui.graphics.Color(0xFF1D222D),
                             border = BorderStroke(1.dp, androidx.compose.ui.graphics.Color(0xFF3A4152))
@@ -1077,24 +1327,40 @@ private fun SensitiveWordsDialog(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = word,
-                                    color = androidx.compose.ui.graphics.Color.White,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Medium
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Checkbox(
+                                        checked = group.checked,
+                                        onCheckedChange = { onToggleGroupChecked(group.id, it) }
+                                    )
+                                    Column {
+                                        Text(
+                                            text = group.name,
+                                            color = androidx.compose.ui.graphics.Color.White,
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = "${group.words.size} word(s)",
+                                            color = androidx.compose.ui.graphics.Color(0xFF9AA3B5),
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                }
                                 Text(
                                     text = "✕",
                                     color = androidx.compose.ui.graphics.Color(0xFFFF7A66),
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Bold,
                                     modifier = Modifier
-                                        .clickable { onRemoveWord(idx) }
-                                        .padding(horizontal = 4.dp)
+                                        .clickable { onDeleteGroup(group.id) }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp)
                                 )
                             }
                         }
@@ -1109,24 +1375,24 @@ private fun SensitiveWordsDialog(
         }
     )
 
-    if (showAddInput) {
+    if (showAddGroupDialog) {
         AlertDialog(
-            onDismissRequest = { showAddInput = false },
-            title = { Text("Add Sensitive Word") },
+            onDismissRequest = { showAddGroupDialog = false },
+            title = { Text("Add Group") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     OutlinedTextField(
-                        value = wordInput,
+                        value = groupNameInput,
                         onValueChange = {
-                            wordInput = it
-                            errorText = null
+                            groupNameInput = it
+                            groupError = null
                         },
                         singleLine = true,
-                        label = { Text("Exact word (e.g. become)") }
+                        label = { Text("Group name") }
                     )
-                    if (errorText != null) {
+                    if (groupError != null) {
                         Text(
-                            text = errorText!!,
+                            text = groupError!!,
                             color = androidx.compose.ui.graphics.Color(0xFFFF7A66),
                             fontSize = 12.sp
                         )
@@ -1135,24 +1401,17 @@ private fun SensitiveWordsDialog(
             },
             confirmButton = {
                 Button(onClick = {
-                    val cleaned = wordInput.trim().lowercase()
-                    when {
-                        cleaned.isEmpty() -> errorText = "Enter a word"
-                        words.contains(cleaned) -> errorText = "Already in the list"
-                        words.size >= MAX_SENSITIVE_WORDS -> errorText = "Max $MAX_SENSITIVE_WORDS words"
-                        else -> {
-                            onAddWord(cleaned)
-                            showAddInput = false
-                        }
+                    val cleaned = groupNameInput.trim()
+                    if (cleaned.isEmpty()) {
+                        groupError = "Enter a group name"
+                    } else {
+                        onAddGroup(cleaned)
+                        showAddGroupDialog = false
                     }
-                }) {
-                    Text("Add")
-                }
+                }) { Text("Add") }
             },
             dismissButton = {
-                TextButton(onClick = { showAddInput = false }) {
-                    Text("Cancel")
-                }
+                TextButton(onClick = { showAddGroupDialog = false }) { Text("Cancel") }
             }
         )
     }
@@ -1643,6 +1902,58 @@ private fun createDimmedWhiteOnBlackBoostBitmap(source: Bitmap): Bitmap {
     return boosted
 }
 
+private fun createLightCanvasInkBoostBitmap(source: Bitmap): Bitmap {
+    val boosted = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(boosted)
+    val inkMatrix = ColorMatrix(
+        floatArrayOf(
+            2.6f, 0f, 0f, 0f, -155f,
+            0f, 2.6f, 0f, 0f, -155f,
+            0f, 0f, 2.6f, 0f, -155f,
+            0f, 0f, 0f, 1f, 0f
+        )
+    )
+    val paint = Paint().apply {
+        colorFilter = ColorMatrixColorFilter(inkMatrix)
+        isAntiAlias = true
+    }
+    canvas.drawBitmap(source, 0f, 0f, paint)
+    return boosted
+}
+
+private fun isBrightCanvas(bitmap: Bitmap): Boolean {
+    val sampleW = bitmap.width.coerceAtMost(160)
+    val sampleH = bitmap.height.coerceAtMost(160)
+    if (sampleW <= 0 || sampleH <= 0) return true
+    val scaled = Bitmap.createScaledBitmap(bitmap, sampleW, sampleH, false)
+    try {
+        val pixels = IntArray(sampleW * sampleH)
+        scaled.getPixels(pixels, 0, sampleW, 0, 0, sampleW, sampleH)
+        var sumLuma = 0L
+        for (p in pixels) {
+            val r = (p ushr 16) and 0xFF
+            val g = (p ushr 8) and 0xFF
+            val b = p and 0xFF
+            sumLuma += (r * 299 + g * 587 + b * 114) / 1000
+        }
+        return (sumLuma.toFloat() / pixels.size) > 170f
+    } finally {
+        if (scaled !== bitmap && !scaled.isRecycled) scaled.recycle()
+    }
+}
+
+private fun rectsOverlapSignificantly(a: Rect, b: Rect): Boolean {
+    if (!Rect.intersects(a, b)) return false
+    val interW = (minOf(a.right, b.right) - maxOf(a.left, b.left)).coerceAtLeast(0)
+    val interH = (minOf(a.bottom, b.bottom) - maxOf(a.top, b.top)).coerceAtLeast(0)
+    val interArea = interW.toLong() * interH.toLong()
+    val minArea = minOf(
+        a.width().toLong() * a.height().toLong(),
+        b.width().toLong() * b.height().toLong()
+    ).coerceAtLeast(1L)
+    return interArea.toFloat() / minArea.toFloat() >= 0.5f
+}
+
 private fun replacePreviewBitmap(current: Bitmap?, next: Bitmap?): Bitmap? {
     if (current != null && current !== next && !current.isRecycled) current.recycle()
     return next
@@ -1702,7 +2013,8 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
     var scanAngles by remember { mutableStateOf(initial.scanAngles) }
     var dontSaveIfNoRedaction by remember { mutableStateOf(initial.dontSaveIfNoRedaction) }
     var extractTextInfoOnRedacted by remember { mutableStateOf(initial.extractTextInfoOnRedacted) }
-    var sensitiveWords by remember { mutableStateOf(initial.sensitiveWords) }
+    var sensitiveWordGroups by remember { mutableStateOf(initial.sensitiveWordGroups) }
+    var doublePassEnabled by remember { mutableStateOf(initial.doublePassEnabled) }
     var showSensitiveWordsDialog by remember { mutableStateOf(false) }
     var boundingBoxScale by remember { mutableFloatStateOf(initial.boundingBoxScale) }
     var screenshotReductionPercent by remember { mutableIntStateOf(initial.screenshotReductionPercent) }
@@ -1741,6 +2053,14 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
             add(FilterConfig(letters2.trim().lowercase(), ends2, starts2, contains2, mode2, color2))
         }
     }
+
+    fun collectActiveSensitiveWords(): List<String> = sensitiveWordGroups
+        .filter { it.checked }
+        .flatMap { it.words }
+        .map { it.trim().lowercase() }
+        .filter { it.isNotEmpty() }
+        .distinct()
+        .take(MAX_SENSITIVE_WORDS)
 
     fun clearStagedCameraShots() {
         stagedCameraShots.forEach { runCatching { it.file.delete() } }
@@ -1817,14 +2137,15 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         dim: Int = maxDimension, pdfRes: Int = pdfImageResolution, autoDel: Boolean = autoDeleteOriginal,
         fiveAngles: Boolean = scanFiveAngles, angles: List<Int> = scanAngles,
         skipSaveIfZero: Boolean = dontSaveIfNoRedaction, extractInfo: Boolean = extractTextInfoOnRedacted,
-        sensWords: List<String> = sensitiveWords,
+        groups: List<SensitiveWordGroup> = sensitiveWordGroups,
+        doublePass: Boolean = doublePassEnabled,
         boxScale: Float = boundingBoxScale, screenshotReduction: Int = screenshotReductionPercent,
         triggerMode: String = accessibilityTriggerMode, separateRoles: Boolean = separateThreeRoleCount,
         history: List<String> = historyFileNames
     ) {
         savePrefs(
             context, FilterConfig(l1, e1, s1, c1, m1, col1), FilterConfig(l2, e2, s2, c2, m2, col2),
-            dim, pdfRes, autoDel, fiveAngles, angles, skipSaveIfZero, extractInfo, sensWords,
+            dim, pdfRes, autoDel, fiveAngles, angles, skipSaveIfZero, extractInfo, groups, doublePass,
             boxScale, screenshotReduction, triggerMode, separateRoles, history
         )
     }
@@ -1833,8 +2154,9 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         FilterConfig(letters1, ends1, starts1, contains1, mode1, color1),
         FilterConfig(letters2, ends2, starts2, contains2, mode2, color2),
         maxDimension, pdfImageResolution, autoDeleteOriginal, scanFiveAngles, scanAngles,
-        dontSaveIfNoRedaction, extractTextInfoOnRedacted, sensitiveWords, boundingBoxScale,
-        screenshotReductionPercent, accessibilityTriggerMode, separateThreeRoleCount, historyFileNames
+        dontSaveIfNoRedaction, extractTextInfoOnRedacted, collectActiveSensitiveWords(), sensitiveWordGroups,
+        doublePassEnabled, boundingBoxScale, screenshotReductionPercent, accessibilityTriggerMode,
+        separateThreeRoleCount, historyFileNames
     )
 
     val exportSettingsLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri: Uri? ->
@@ -1862,7 +2184,8 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                     maxDimension = imported.maxDimension; pdfImageResolution = imported.pdfImageResolution; autoDeleteOriginal = imported.autoDeleteOriginal
                     scanFiveAngles = imported.scanFiveAngles; scanAngles = imported.scanAngles
                     dontSaveIfNoRedaction = imported.dontSaveIfNoRedaction; extractTextInfoOnRedacted = imported.extractTextInfoOnRedacted
-                    sensitiveWords = imported.sensitiveWords
+                    sensitiveWordGroups = imported.sensitiveWordGroups
+                    doublePassEnabled = imported.doublePassEnabled
                     boundingBoxScale = imported.boundingBoxScale; screenshotReductionPercent = imported.screenshotReductionPercent
                     accessibilityTriggerMode = imported.accessibilityTriggerMode; separateThreeRoleCount = imported.separateThreeRoleCount
                     persistCurrent()
@@ -1920,7 +2243,8 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
         val anglesSnapshot = scanAngles.toList()
         val shouldSkipZeroRedactionSave = dontSaveIfNoRedaction
         val shouldExtractTextInfo = extractTextInfoOnRedacted
-        val sensitiveWordsSnapshot = sensitiveWords.toList()
+        val sensitiveWordsSnapshot = collectActiveSensitiveWords()
+        val shouldDoublePass = doublePassEnabled
         val activeBoxScale = boundingBoxScale
         val shouldSeparateRoles = separateThreeRoleCount
 
@@ -1967,7 +2291,8 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                                 boundingBoxScale = activeBoxScale,
                                 scanAnglesEnabled = shouldScanAngles,
                                 scanAngles = anglesSnapshot,
-                                sensitiveWords = sensitiveWordsSnapshot
+                                sensitiveWords = sensitiveWordsSnapshot,
+                                doublePassEnabled = shouldDoublePass
                             )
                             processed = redactedBmp
                             totalStarts += breakdown.startsWithCount
@@ -2113,18 +2438,42 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
 
     if (showSensitiveWordsDialog) {
         SensitiveWordsDialog(
-            words = sensitiveWords,
-            onAddWord = { word ->
-                val next = (sensitiveWords + word).distinct().take(MAX_SENSITIVE_WORDS)
-                sensitiveWords = next
-                persistCurrent(sensWords = next)
+            groups = sensitiveWordGroups,
+            onAddGroup = { name ->
+                val next = sensitiveWordGroups + SensitiveWordGroup(
+                    id = UUID.randomUUID().toString(),
+                    name = name,
+                    checked = true,
+                    words = emptyList()
+                )
+                sensitiveWordGroups = next
+                persistCurrent(groups = next)
             },
-            onRemoveWord = { idx ->
-                if (idx in sensitiveWords.indices) {
-                    val next = sensitiveWords.filterIndexed { i, _ -> i != idx }
-                    sensitiveWords = next
-                    persistCurrent(sensWords = next)
+            onToggleGroupChecked = { groupId, checked ->
+                val next = sensitiveWordGroups.map { if (it.id == groupId) it.copy(checked = checked) else it }
+                sensitiveWordGroups = next
+                persistCurrent(groups = next)
+            },
+            onDeleteGroup = { groupId ->
+                val next = sensitiveWordGroups.filterNot { it.id == groupId }
+                sensitiveWordGroups = next
+                persistCurrent(groups = next)
+            },
+            onAddWordToGroup = { groupId, word ->
+                val next = sensitiveWordGroups.map { g ->
+                    if (g.id == groupId) g.copy(words = (g.words + word).distinct()) else g
                 }
+                sensitiveWordGroups = next
+                persistCurrent(groups = next)
+            },
+            onRemoveWordFromGroup = { groupId, idx ->
+                val next = sensitiveWordGroups.map { g ->
+                    if (g.id == groupId && idx in g.words.indices) {
+                        g.copy(words = g.words.filterIndexed { i, _ -> i != idx })
+                    } else g
+                }
+                sensitiveWordGroups = next
+                persistCurrent(groups = next)
             },
             onDismiss = { showSensitiveWordsDialog = false }
         )
@@ -2310,13 +2659,14 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                 Text("Extract text Info on the redacted image/screenshot", color = androidx.compose.ui.graphics.Color.White, fontSize = 14.sp)
             }
 
+            val checkedGroupsCount = sensitiveWordGroups.count { it.checked }
             OutlinedButton(
                 onClick = { showSensitiveWordsDialog = true },
                 enabled = !isProcessing,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp)
             ) {
-                Text("Sensitive Words List (${sensitiveWords.size}/$MAX_SENSITIVE_WORDS)")
+                Text("Sensitive Words Groups ($checkedGroupsCount/${sensitiveWordGroups.size} active)")
             }
 
             if (summaryResultText.isNotEmpty()) {
@@ -2384,6 +2734,10 @@ fun BatchPhotoRedactorScreen(screenshotTick: Int = 0) {
                             Row(modifier = Modifier.fillMaxWidth().clickable { val next = !separateThreeRoleCount; separateThreeRoleCount = next; persistCurrent(separateRoles = next) }, verticalAlignment = Alignment.CenterVertically) {
                                 Checkbox(checked = separateThreeRoleCount, onCheckedChange = { separateThreeRoleCount = it; persistCurrent(separateRoles = it) })
                                 Text("Separate The 3 Role Count", color = androidx.compose.ui.graphics.Color.White, fontSize = 14.sp)
+                            }
+                            Row(modifier = Modifier.fillMaxWidth().clickable { val next = !doublePassEnabled; doublePassEnabled = next; persistCurrent(doublePass = next) }, verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = doublePassEnabled, onCheckedChange = { doublePassEnabled = it; persistCurrent(doublePass = it) })
+                                Text("Double-Pass OCR Scan (Slower)", color = androidx.compose.ui.graphics.Color.White, fontSize = 14.sp)
                             }
                         }
                     }
@@ -2682,7 +3036,8 @@ fun redactBitmapWithBreakdown(
     scanFiveAngles: Boolean = false,
     scanAnglesEnabled: Boolean = scanFiveAngles,
     scanAngles: List<Int> = DEFAULT_SCAN_ANGLES,
-    sensitiveWords: List<String> = emptyList()
+    sensitiveWords: List<String> = emptyList(),
+    doublePassEnabled: Boolean = false
 ): Pair<Bitmap, RedactionBreakdown> {
     val resultBitmap = source.copy(Bitmap.Config.ARGB_8888, true)
     val canvas = Canvas(resultBitmap)
@@ -2692,20 +3047,35 @@ fun redactBitmapWithBreakdown(
     var totalStarts = 0; var totalEnds = 0; var totalContains = 0
     var enhanced: Bitmap? = null
     var dimBoosted: Bitmap? = null
+    var lightInkBoosted: Bitmap? = null
     try {
+        val brightCanvas = isBrightCanvas(source)
         enhanced = createOcrEnhancedBitmap(source)
         dimBoosted = createDimmedWhiteOnBlackBoostBitmap(source)
+        lightInkBoosted = if (brightCanvas) createLightCanvasInkBoostBitmap(source) else null
+
+        val primaryZeroBitmap = lightInkBoosted ?: enhanced
+        val secondaryZeroBitmap = if (brightCanvas) enhanced else dimBoosted
+
         for (angle in anglesToScan) {
             if (angle == 0f) {
-                val (rects, b) = collectMatchesForAngle(recognizer, enhanced, Matrix(), resultBitmap.width, resultBitmap.height, filters, boundingBoxScale, sensitiveWords)
+                val (rects, b) = collectMatchesForAngle(recognizer, primaryZeroBitmap, Matrix(), resultBitmap.width, resultBitmap.height, filters, boundingBoxScale, sensitiveWords)
                 allRects.addAll(rects); totalStarts += b.startsWithCount; totalEnds += b.endsWithCount; totalContains += b.containsCount
 
-                val (dimRects, dimB) = collectMatchesForAngle(recognizer, dimBoosted, Matrix(), resultBitmap.width, resultBitmap.height, filters, boundingBoxScale, sensitiveWords)
-                allRects.addAll(dimRects); totalStarts += dimB.startsWithCount; totalEnds += dimB.endsWithCount; totalContains += dimB.containsCount
+                if (doublePassEnabled) {
+                    val (extraRects, _) = collectMatchesForAngle(recognizer, secondaryZeroBitmap, Matrix(), resultBitmap.width, resultBitmap.height, filters, boundingBoxScale, sensitiveWords)
+                    for (candidate in extraRects) {
+                        val duplicate = allRects.any { it.colorInt == candidate.colorInt && rectsOverlapSignificantly(it.rect, candidate.rect) }
+                        if (!duplicate) {
+                            allRects.add(candidate)
+                            totalContains += 1
+                        }
+                    }
+                }
             } else {
                 var rot: Bitmap? = null
                 try {
-                    val (rotated, inv) = rotateBitmapForScan(enhanced, angle); rot = rotated
+                    val (rotated, inv) = rotateBitmapForScan(primaryZeroBitmap, angle); rot = rotated
                     val (rects, b) = collectMatchesForAngle(recognizer, rot, inv, resultBitmap.width, resultBitmap.height, filters, boundingBoxScale, sensitiveWords)
                     allRects.addAll(rects); totalStarts += b.startsWithCount; totalEnds += b.endsWithCount; totalContains += b.containsCount
                 } finally { rot?.let { if (!it.isRecycled) it.recycle() } }
@@ -2714,6 +3084,7 @@ fun redactBitmapWithBreakdown(
     } finally {
         enhanced?.let { if (!it.isRecycled) it.recycle() }
         dimBoosted?.let { if (!it.isRecycled) it.recycle() }
+        lightInkBoosted?.let { if (!it.isRecycled) it.recycle() }
     }
     for (item in allRects) { paint.color = item.colorInt; canvas.drawRect(item.rect, paint) }
     return resultBitmap to RedactionBreakdown(totalStarts, totalEnds, totalContains)
